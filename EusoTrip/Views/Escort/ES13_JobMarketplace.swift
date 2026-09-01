@@ -6,6 +6,13 @@
 //  ordered by a live sort key, with an URGENT broadcast class pinned above
 //  the ranking and APPLY as the single verb.
 //
+//  Web parity: client/src/pages/EscortJobMarketplace.tsx, mounted at the route
+//  /escort/marketplace in client/src/App.tsx:941 behind guard(ESCT); the same
+//  role list is declared in client/src/hooks/useRoleAccess.ts:98
+//  (ESCORT · ADMIN · SUPER_ADMIN). transportMode truck · country US today
+//  (CA and MX tenders take the same row shape) · currency USD, and the only
+//  money on this surface is the escort's own completed-book average.
+//
 //  Wiring truth (code-traced this firing against
 //  frontend/server/routers/escorts.ts, working tree, 4745 lines):
 //    REAL  escorts.getAvailableJobs     escorts.ts:771  → the board rows
@@ -24,6 +31,27 @@
 //          INSERT escortAssignments status 'pending'; the server's own
 //          duplicate guard throws "Already applied to this job" and that
 //          message is surfaced verbatim rather than pre-empted locally.
+//
+//  WRITE PATH of the one mutation this screen owns (applyForJob):
+//    DB ROW ... one escortAssignments row — INSERT escorts.ts:903 (loadId,
+//               escortUserId, position, status 'pending', rate, notes,
+//               driverUserId, carrierUserId).
+//    WS ....... ESCORT_JOB_APPLIED fanned to WS_CHANNELS.LOAD + the catalyst +
+//               the driver + the applicant, escorts.ts:915-918.
+//    CHAIN .... blockchainAuditTrail row: ABSENT, and named rather than
+//               implied. The table is real and load-keyed (drizzle/schema.ts
+//               :10018, GAP-444, per-load hash chain with the
+//               blockchain_load_prevhash_unique fork guard) and dozens of
+//               routers append to it, but escorts.ts holds zero inserts
+//               against it (grep: 0 hits in 4745 lines), and neither of the
+//               other two escortAssignments writers appends one either
+//               (dispatch.ts:3101 assignEscort, convoy.ts:96 / :120). So an
+//               escort's application to a tender is un-chained end to end
+//               today. Proposed for the tRPC team: a best-effort insert in
+//               applyForJob keyed loadId with eventType 'escort.jobApplied'
+//               and eventData {loadId, escortUserId, position, appliedAt} —
+//               the appointments.ts:122 shape. Nothing on this screen claims
+//               an audit trail that does not exist.
 //
 //  ABSENT (named gaps — nothing on this screen pretends otherwise):
 //    · Load WIDTH. The loads table has no width/height/length column; the
@@ -56,16 +84,27 @@
 //  CHAIN A1 SILENT. A newly posted tender does not light this board on the
 //  phone. The server half exists — escorts.requestEscort (escorts.ts:572)
 //  calls emitEscortJobAvailable (escorts.ts:624) onto WS_CHANNELS.ESCORT_JOBS
+//  — and the web client subscribes (client/src/hooks/useRealtimeEvents.ts:295)
 //  — but iOS never joins the escort:jobs room and RealtimeService handles
-//  only escort:job_applied / job_assigned / job_started / job_completed, so
+//  only escort:job_applied / job_assigned / job_started / job_completed
+//  (RealtimeService.swift:499-506, re-read this fire; the line cited before,
+//  :451-458, has drifted and is now the financial:* case), so
 //  escort:job_available is dropped. The board therefore lights on POLL: the
 //  freshness dot is amber, the sweep line says "no push lane", and pull-to-
 //  refresh is the real refresh path. Missing half for the chain ledger:
 //  an escort:jobs room join + an escort:job_available case in
 //  RealtimeService.swift (not edited here — single-writer file).
 //
-//  RBAC: escortProcedure (escorts.ts:11) → roleProcedure(ROLES.ESCORT);
-//  applications are self-scoped by resolveEscortUserId (escorts.ts:138).
+//  RBAC: every procedure this file calls reads `protectedProcedure` on the face
+//  of escorts.ts, which elsewhere in the tree means the weaker session-only
+//  gate. It does not here, and that was checked at the definition rather than
+//  assumed from the name: escorts.ts:11 imports
+//  `escortProcedure as protectedProcedure`, and escortProcedure is declared
+//  `roleProcedure(ROLES.ESCORT)` at server/_core/trpc.ts:228. Counter-proof in
+//  the same router — requestEscort, which POSTS a tender, is an explicit
+//  roleProcedure(DRIVER, SHIPPER, CATALYST, BROKER, DISPATCH) at escorts.ts:572,
+//  so this role can read and apply to the board but can never post to it.
+//  Applications are self-scoped by resolveEscortUserId (escorts.ts:138).
 //
 //  Sole author: Mike "Diego" Usoro / Eusorone Technologies, Inc.
 //  Powered by ESANG AI™.
@@ -184,6 +223,18 @@ struct EscortJobMarketplace: View {
     @State private var toast: String? = nil
     @State private var sweptAt: Date? = nil
 
+    /// The 14-kit ListRow leading chip. `Radius` carries no 10-pt token
+    /// (sm 8 · md 12 · lg 16 · xl 20), so the kit's chip value is spelled
+    /// out here rather than rounded to the nearest token.
+    private enum ListRowChip {
+        static let side: CGFloat = 40
+        static let radius: CGFloat = 10
+    }
+
+    private static var listRowChipShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: ListRowChip.radius, style: .continuous)
+    }
+
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: Space.s4) {
@@ -222,10 +273,16 @@ struct EscortJobMarketplace: View {
         return "ESCORT NETWORK"
     }
 
+    /// HOME ramp: 34 / 700 / -0.6. This is a top-level board — eyebrow, subline,
+    /// full-width hairline, role tab bar, no back affordance — not a detail
+    /// drill-in, so it takes the display size rather than 28 / -0.4. The string
+    /// is "Marketplace" and not "Job Marketplace" because at 34 the long form
+    /// runs under the count chip on a 440-wide frame; the eyebrow directly above
+    /// still reads ESCORT · JOB MARKETPLACE.
     private var titleRow: some View {
         HStack(alignment: .center, spacing: Space.s3) {
-            Text("Job Marketplace")
-                .font(.system(size: 28, weight: .heavy)).tracking(-0.4)
+            Text("Marketplace")
+                .font(.system(size: 34, weight: .bold)).tracking(-0.6)
                 .foregroundStyle(LinearGradient.diagonal)
                 .lineLimit(1).minimumScaleFactor(0.7)
             Spacer(minLength: 0)
@@ -325,9 +382,9 @@ struct EscortJobMarketplace: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Space.s4)
         .background(palette.bgCard)
-        .overlay(RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+        .overlay(RoundedRectangle(cornerRadius: Radius.xl, style: .continuous)
             .strokeBorder(palette.borderFaint, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.xl, style: .continuous))
     }
 
     private var errorCard: some View {
@@ -355,9 +412,9 @@ struct EscortJobMarketplace: View {
         .padding(Space.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.bgCard)
-        .overlay(RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+        .overlay(RoundedRectangle(cornerRadius: Radius.xl, style: .continuous)
             .strokeBorder(Brand.danger.opacity(0.4), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.xl, style: .continuous))
     }
 
     // MARK: Urgent class (real server `urgency` flag — a time ring, not a geo ring)
@@ -381,14 +438,18 @@ struct EscortJobMarketplace: View {
     }
 
     private func urgentRow(_ row: AvailableJobRow) -> some View {
-        HStack(alignment: .top, spacing: Space.s3) {
+        HStack(alignment: .top, spacing: Space.s2) {
+            // 40×40 rx10 ListRow icon chip — the urgency ring lives inside it so
+            // the broadcast row keeps the same left rhythm as the ranked rows.
             ZStack {
-                Circle().strokeBorder(Brand.danger.opacity(0.28), lineWidth: 1.2).frame(width: 44, height: 44)
-                Circle().strokeBorder(Brand.danger.opacity(0.45), lineWidth: 1.2).frame(width: 30, height: 30)
-                Circle().fill(Brand.danger.opacity(0.85)).frame(width: 15, height: 15)
-                Circle().fill(.white).frame(width: 5, height: 5)
+                Circle().strokeBorder(Brand.danger.opacity(0.28), lineWidth: 1.2).frame(width: 34, height: 34)
+                Circle().strokeBorder(Brand.danger.opacity(0.45), lineWidth: 1.2).frame(width: 23, height: 23)
+                Circle().fill(Brand.danger.opacity(0.85)).frame(width: 12, height: 12)
+                Circle().fill(.white).frame(width: 4, height: 4)
             }
-            .frame(width: 48, height: 48)
+            .frame(width: ListRowChip.side, height: ListRowChip.side)
+            .background(Brand.danger.opacity(0.14), in: Self.listRowChipShape)
+            .overlay(Self.listRowChipShape.strokeBorder(Brand.danger.opacity(0.35), lineWidth: 1))
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.lane)
                     .font(.system(size: 14, weight: .bold)).foregroundStyle(palette.textPrimary)
@@ -406,9 +467,9 @@ struct EscortJobMarketplace: View {
         .padding(Space.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Brand.danger.opacity(0.10))
-        .overlay(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
+        .overlay(RoundedRectangle(cornerRadius: Radius.xl, style: .continuous)
             .strokeBorder(Brand.danger.opacity(0.45), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.xl, style: .continuous))
     }
 
     private func urgentMeta(_ row: AvailableJobRow) -> String {
@@ -492,21 +553,25 @@ struct EscortJobMarketplace: View {
     private func tenderRow(_ row: AvailableJobRow, rank: Int) -> some View {
         let top = rank == 1 && !row.isFilled
         let ink = row.isFilled ? palette.textTertiary : palette.textPrimary
+        let chipTint: Color = top ? Brand.blue : (row.didApply ? Brand.escort : palette.textTertiary)
         return HStack(alignment: .top, spacing: Space.s2) {
-            VStack(alignment: .leading, spacing: 0) {
+            // 40×40 rx10 ListRow icon chip — carries the rank ordinal
+            VStack(spacing: 0) {
                 Text(String(format: "%02d", rank))
-                    .font(.system(size: 18, weight: .heavy, design: .monospaced))
+                    .font(.system(size: 17, weight: .heavy, design: .monospaced))
                     .foregroundStyle(top ? AnyShapeStyle(LinearGradient.diagonal)
                                          : AnyShapeStyle(palette.textTertiary.opacity(0.65)))
                 Text("RANK")
-                    .font(.system(size: 7, weight: .heavy)).tracking(0.5)
+                    .font(.system(size: 6.5, weight: .heavy)).tracking(0.5)
                     .foregroundStyle(palette.textTertiary)
             }
-            .frame(width: 30, alignment: .leading)
+            .frame(width: ListRowChip.side, height: ListRowChip.side)
+            .background(chipTint.opacity(top ? 0.10 : 0.06), in: Self.listRowChipShape)
+            .overlay(Self.listRowChipShape.strokeBorder(chipTint.opacity(top ? 0.30 : 0.14), lineWidth: 1))
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(row.lane)
-                    .font(.system(size: 13.5, weight: .bold)).foregroundStyle(ink)
+                    .font(.system(size: 14, weight: .bold)).foregroundStyle(ink)
                     .lineLimit(1).minimumScaleFactor(0.8)
                 Text(rowMeta(row))
                     .font(EType.mono(.caption))
@@ -536,9 +601,9 @@ struct EscortJobMarketplace: View {
         .padding(Space.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.bgCard)
-        .overlay(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
+        .overlay(RoundedRectangle(cornerRadius: Radius.xl, style: .continuous)
             .strokeBorder(palette.borderFaint, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.xl, style: .continuous))
     }
 
     private func rowMeta(_ row: AvailableJobRow) -> String {
@@ -683,9 +748,9 @@ struct EscortJobMarketplace: View {
         .padding(Space.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.bgCard)
-        .overlay(RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+        .overlay(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
             .strokeBorder(palette.borderFaint, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous))
     }
 
     /// Chain A1 SILENT, said in words rather than worn as a live badge.
@@ -701,9 +766,9 @@ struct EscortJobMarketplace: View {
         .padding(Space.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Brand.warning.opacity(0.10))
-        .overlay(RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+        .overlay(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
             .strokeBorder(Brand.warning.opacity(0.35), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous))
     }
 
     @ViewBuilder
