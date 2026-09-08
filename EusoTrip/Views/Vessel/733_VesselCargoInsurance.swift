@@ -2,24 +2,12 @@
 //  733_VesselCargoInsurance.swift
 //  EusoTrip — Vessel Operator · Cargo Insurance.
 //
-//  Faithful 1:1 native port of the canonical wireframe "733 Vessel Cargo
-//  Insurance · Dark/Light". DETAIL/MONEY archetype: a per-booking all-risk
-//  marine cargo quote — declared insured value → live premium, ICC (A) clause,
-//  deductible, a certificate/commodity read strip, and a purchase action.
-//
-//  HONEST BINDING (server/routers/insurance.ts + vesselShipments.ts):
-//    · vesselShipments.getVesselShipments      — anchors the quote to a real ocean booking.
-//    · vesselShipments.getVesselShipmentDetail  — resolves the real lane (origin/destination ports).
-//    · insurance.getPerLoadQuote                — REAL premium/deductible/policyType from the
-//                                                 operator's DECLARED insured value (marine cargo is a
-//                                                 declared-value cover; the value is a user control, the
-//                                                 premium is a real server computation — never fabricated).
-//    · insurance.getCertificates                — real COI count on file.
-//    · insurance.getCommodityInsuranceRequirements — real commodity coverage floor.
-//    · insurance.purchasePerLoad                — REAL purchase mutation (writes a policy + wallet debit).
-//  HONEST GAP: war-risk endorsement toggle + per-leg sub-limit are not yet on
-//  getPerLoadQuote's return; surfaced as an explicit awaiting note, no fake data.
-//  RBAC vesselProcedure/protected · transportMode=vessel · US/CA/MX premium-tax overlay is server-side.
+//  Existing detail/money composition; evidence-state repair, not new design approval.
+//  Vessel booking and certificate records are read from the backend. Neither a
+//  platform reference nor a commodity requirement establishes bound coverage.
+//  The current per-load quote/purchase backend rejects unsupported issuer binding.
+//  Currency, marine terms, endorsements and shipment-specific requirements still
+//  require an issuer-backed contract before this becomes a binding workflow.
 //
 
 import SwiftUI
@@ -106,12 +94,11 @@ private struct VesselCargoInsuranceBody: View {
     @State private var detail: VesselShipmentDetail733? = nil
     @State private var quote: PerLoadQuote733? = nil
     @State private var certs: [CertRow733] = []
+    @State private var certificateReadError: String?
     @State private var commodityReq: CommodityReq733? = nil
 
-    // Declared insured value — a REAL operator control (marine cargo is a
-    // declared-value cover). Starts at a neutral declaration the user adjusts;
-    // the premium is always a live server computation of THIS value.
-    @State private var declaredValue: Double = 180_000
+    // Zero is an unentered control value, never displayed as insured cargo.
+    @State private var declaredValue: Double = 0
 
     @State private var loading = true
     @State private var loadError: String? = nil
@@ -119,8 +106,6 @@ private struct VesselCargoInsuranceBody: View {
     @State private var purchasing = false
     @State private var actionMessage: String? = nil
     @State private var actionError: String? = nil
-
-    private let clause = "ICC (A)"
 
     var body: some View {
         ScrollView(showsIndicators: false) {
@@ -208,7 +193,7 @@ private struct VesselCargoInsuranceBody: View {
 
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
-                    tagChip("all-risk"); tagChip(clause)
+                    tagChip("declared value"); tagChip("terms unconfirmed")
                     Spacer()
                 }
                 HStack(alignment: .top, spacing: Space.s4) {
@@ -222,20 +207,20 @@ private struct VesselCargoInsuranceBody: View {
                         Text("per-booking premium")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.textSecondary)
-                        Text("\(usdCompact(insured)) insured · \(clause)")
+                        Text(insured > 0 ? "\(usdCompact(insured)) declared · coverage unconfirmed" : "Value not entered · coverage unconfirmed")
                             .font(.system(size: 11))
                             .foregroundStyle(palette.textTertiary)
                     }
                     Spacer(minLength: 0)
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text("QUOTED")
+                        Text("UNCONFIRMED")
                             .font(.system(size: 9, weight: .heavy)).tracking(0.6)
                             .foregroundStyle(palette.textTertiary)
                         Text(ratePct.map { String(format: "%.2f%%", $0) } ?? "—")
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(palette.textPrimary)
                             .monospacedDigit()
-                        Text("of insured value")
+                        Text("of declared value")
                             .font(.system(size: 10))
                             .foregroundStyle(palette.textSecondary)
                     }
@@ -259,7 +244,7 @@ private struct VesselCargoInsuranceBody: View {
     private var kpiStrip: some View {
         HStack(spacing: Space.s3) {
             kpiCell("PREMIUM", quote?.totalPremium.map { usd0($0) } ?? "—", highlight: true)
-            kpiCell("INSURED", usdCompact(quote?.coverage ?? declaredValue), highlight: false)
+            kpiCell("DECLARED", declaredValue > 0 ? usdCompact(declaredValue) : "—", highlight: false)
             kpiCell("DEDUCT.", quote?.deductible.map { usd0($0) } ?? "—", highlight: false)
         }
     }
@@ -291,24 +276,24 @@ private struct VesselCargoInsuranceBody: View {
     private var declaredValueControl: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("DECLARED INSURED VALUE")
+                Text("DECLARED CARGO VALUE")
                     .font(.system(size: 9, weight: .heavy)).tracking(1.0)
                     .foregroundStyle(palette.textTertiary)
                 Spacer()
-                Text(quoting ? "quoting…" : "live premium")
+                Text(quoting ? "checking…" : "unconfirmed")
                     .font(EType.mono(.micro))
                     .foregroundStyle(palette.textTertiary)
             }
             HStack(spacing: Space.s3) {
                 stepBtn("minus") { adjust(-10_000) }
-                Text(usd0(declaredValue))
+                Text(declaredValue > 0 ? usd0(declaredValue) : "Not entered")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(palette.textPrimary)
                     .monospacedDigit()
                     .frame(maxWidth: .infinity)
                 stepBtn("plus") { adjust(10_000) }
             }
-            Text("Operator-declared shipment value · CIF basis · premium independently recomputed")
+            Text("Operator-declared value in USD · not confirmation of coverage")
                 .font(.system(size: 10))
                 .foregroundStyle(palette.textTertiary)
         }
@@ -329,35 +314,35 @@ private struct VesselCargoInsuranceBody: View {
         .buttonStyle(.plain)
     }
     private func adjust(_ delta: Double) {
-        declaredValue = max(10_000, declaredValue + delta)
+        declaredValue = max(0, declaredValue + delta)
     }
 
     // MARK: Quote section — 3 read rows
 
     private var quoteSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sectionLabel("QUOTE · getPerLoadQuote", ref: "LIVE UNDERWRITER QUOTE", gap: false)
+            sectionLabel("COVERAGE EVIDENCE", ref: "ISSUER CONFIRMATION REQUIRED", gap: quote == nil)
             VStack(spacing: 0) {
                 quoteRow(
                     icon: "shield.lefthalf.filled", tint: Color(hex: 0x5AB0FF),
-                    title: "All-risk marine cargo",
-                    sub: "Institute Cargo Clauses A",
-                    chip: "QUOTED", chipTint: Color(hex: 0x5AB0FF),
+                    title: "Marine cargo coverage",
+                    sub: "Terms require issuer confirmation",
+                    chip: quote == nil ? "PENDING" : "REVIEW", chipTint: Color(hex: 0x5AB0FF),
                     trailing: quote?.totalPremium.map { usd0($0) } ?? "—")
                 rowDivider
                 quoteRow(
-                    icon: "doc.text.fill", tint: Brand.success,
+                    icon: "doc.text.fill", tint: Color(hex: 0x5AB0FF),
                     title: "Certificates on file",
                     sub: certSubtitle,
-                    chip: "COI×\(certs.count)", chipTint: Brand.success,
-                    trailing: certs.isEmpty ? "none" : "active")
+                    chip: certificateReadError == nil ? "COI×\(certs.count)" : "RETRY", chipTint: Color(hex: 0x5AB0FF),
+                    trailing: certificateReadError == nil ? (certs.isEmpty ? "none" : "on file") : "unavailable")
                 rowDivider
                 quoteRow(
                     icon: "checklist", tint: Color(hex: 0x5AB0FF),
                     title: "Commodity reqs\(commodityLabelSuffix)",
                     sub: commoditySubtitle,
-                    chip: commodityReq == nil ? "—" : "MET", chipTint: Brand.success,
-                    trailing: commodityReq == nil ? "—" : "OK")
+                    chip: commodityReq == nil ? "—" : "REVIEW", chipTint: Color(hex: 0x5AB0FF),
+                    trailing: commodityReq == nil ? "—" : "on file")
             }
             .background(palette.bgCard)
             .overlay(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous).strokeBorder(palette.borderFaint))
@@ -480,9 +465,9 @@ private struct VesselCargoInsuranceBody: View {
         return "\(o) → \(d)\(terms)\(cargo)"
     }
     private var certSubtitle: String {
+        guard certificateReadError == nil else { return "Certificate records unavailable. Retry to check your records." }
         guard !certs.isEmpty else { return "no certificates on file yet" }
-        let active = certs.filter { ($0.status ?? "").lowercased() == "active" }.count
-        return "\(active > 0 ? active : certs.count) active COI\(certs.count == 1 ? "" : "s")"
+        return "\(certs.count) certificate record\(certs.count == 1 ? "" : "s") on file; coverage requires review"
     }
     private var commodityLabelSuffix: String {
         guard let cat = commodityReq?.category, !cat.isEmpty else { return "" }
@@ -521,7 +506,8 @@ private struct VesselCargoInsuranceBody: View {
     }
 
     private func requote() async {
-        guard let b = booking else { return }
+        quote = nil
+        guard let b = booking, declaredValue > 0 else { return }
         quoting = true; defer { quoting = false }
         struct QuoteInput: Encodable {
             let cargoValue: Double; let commodityType: String; let coverageAmount: Double
@@ -543,8 +529,14 @@ private struct VesselCargoInsuranceBody: View {
     private func loadCertsAndReqs(commodity: String, hazmatClass: String?) async {
         struct CertInput: Encodable { let limit: Int }
         struct ReqInput: Encodable { let commodityType: String; let hazmatClass: String? }
-        certs = (try? await EusoTripAPI.shared.query(
-            "insurance.getCertificates", input: CertInput(limit: 10))) ?? []
+        certificateReadError = nil
+        do {
+            certs = try await EusoTripAPI.shared.query(
+                "insurance.getCertificates", input: CertInput(limit: 10))
+        } catch {
+            certs = []
+            certificateReadError = error.eusoUserCopy
+        }
         commodityReq = try? await EusoTripAPI.shared.query(
             "insurance.getCommodityInsuranceRequirements",
             input: ReqInput(commodityType: commodity, hazmatClass: hazmatClass))
@@ -564,7 +556,7 @@ private struct VesselCargoInsuranceBody: View {
         let origin = portLabel(detail?.originPort) ?? "origin"
         let dest = portLabel(detail?.destinationPort) ?? "destination"
         do {
-            let res: PurchaseResult733 = try await EusoTripAPI.shared.mutation(
+            let _: PurchaseResult733 = try await EusoTripAPI.shared.mutation(
                 "insurance.purchasePerLoad",
                 input: PurchaseInput(
                     cargoValue: declaredValue,
@@ -576,9 +568,10 @@ private struct VesselCargoInsuranceBody: View {
                     policyType: q.policyType ?? "all_risk",
                     origin: origin, destination: dest,
                     loadId: b.id))
-            actionMessage = res.policyNumber.map { "Cover bound · policy \($0)." }
-                ?? "Per-booking cargo cover bound."
+            actionMessage = "A platform record was returned, not insurer binding confirmation. Review insurance records and wallet activity."
+            quote = nil
         } catch {
+            quote = nil
             actionError = error.eusoUserCopy
         }
     }

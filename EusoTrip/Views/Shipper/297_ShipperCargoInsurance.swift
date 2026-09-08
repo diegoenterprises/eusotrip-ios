@@ -187,10 +187,9 @@ private final class CargoInsuranceStore: BaseDynamicStore<CargoInsuranceModel> {
     private struct ReqIn: Encodable { let commodityType: String; let hazmatClass: String? }
 
     /// Per-load EusoShield ledger (insurance.getMyPerLoadPolicies). Published
-    /// OUTSIDE the RemoteState model because `.empty` carries no payload —
-    /// the enriched empty branch still needs these rows. Tolerant fetch;
-    /// `[]` is the honest degraded value, never a fabricated row.
+    /// Separate from the annual-policy state so unavailable history stays distinct from empty.
     @Published var perLoadPolicies: [PerLoadPolicy] = []
+    @Published var perLoadHistoryError: Error?
 
     /// FMCSA coverage-requirements ladder (getCommodityInsuranceRequirements).
     /// Fetched only when there are no annual policies on file (the ladder
@@ -230,12 +229,16 @@ private final class CargoInsuranceStore: BaseDynamicStore<CargoInsuranceModel> {
             input: CertsIn(limit: 25)
         )) ?? []
 
-        // Non-blocking: per-load EusoShield ledger — history for the
-        // "Per-load policies" card on BOTH the loaded and empty branches.
-        perLoadPolicies = (try? await EusoTripAPI.shared.query(
-            "insurance.getMyPerLoadPolicies",
-            input: PerLoadIn(status: nil, limit: 10)
-        )) ?? []
+        perLoadHistoryError = nil
+        do {
+            perLoadPolicies = try await EusoTripAPI.shared.query(
+                "insurance.getMyPerLoadPolicies",
+                input: PerLoadIn(status: nil, limit: 10)
+            )
+        } catch {
+            perLoadPolicies = []
+            perLoadHistoryError = error
+        }
 
         // Non-blocking, empty-branch only: FMCSA coverage-minimum ladder.
         // Three probes (general / reefer / hazmat class 3) — each rung is the
@@ -293,9 +296,7 @@ struct ShipperCargoInsurance: View {
                     skeleton
                 case .empty:
                     emptyCard
-                    if !store.perLoadPolicies.isEmpty {
-                        perLoadHistoryCard(store.perLoadPolicies)
-                    }
+                    perLoadHistory
                     if !store.requirementLadder.isEmpty {
                         requirementsLadder(store.requirementLadder)
                     }
@@ -308,9 +309,7 @@ struct ShipperCargoInsurance: View {
                     perLoadQuoteCard
                     ctaRow
                     certificateLine(model.certificates)
-                    if !store.perLoadPolicies.isEmpty {
-                        perLoadHistoryCard(store.perLoadPolicies)
-                    }
+                    perLoadHistory
                 }
             }
             .padding(.horizontal, Space.s4)
@@ -637,14 +636,25 @@ struct ShipperCargoInsurance: View {
 
     // MARK: Per-load policy history (insurance.getMyPerLoadPolicies)
 
-    /// The per-load EusoShield ledger — every single-trip policy this shipper
-    /// has bought, live from `insurance.getMyPerLoadPolicies`. Renders on the
-    /// loaded branch (below the COI line) AND the empty branch, so a shipper
-    /// with zero annual policies still sees the per-load coverage they own.
+    @ViewBuilder
+    private var perLoadHistory: some View {
+        if let error = store.perLoadHistoryError {
+            errorBanner(error)
+        } else if store.perLoadPolicies.isEmpty {
+            Text("No per-load entries on file.")
+                .font(EType.caption).foregroundStyle(palette.textSecondary)
+        } else {
+            perLoadHistoryCard(store.perLoadPolicies)
+        }
+    }
+
     private func perLoadHistoryCard(_ rows: [PerLoadPolicy]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("PER-LOAD POLICIES · \(rows.count) · EUSOSHIELD")
+            Text("PER-LOAD RECORDS · \(rows.count) · EUSOSHIELD")
                 .font(EType.micro).tracking(1.0).foregroundStyle(palette.textTertiary)
+                .padding(.bottom, Space.s3)
+            Text("Currency not recorded. These entries do not confirm bound coverage.")
+                .font(EType.caption).foregroundStyle(palette.textSecondary)
                 .padding(.bottom, Space.s3)
             ForEach(Array(rows.enumerated()), id: \.element.id) { idx, p in
                 perLoadPolicyRow(p)
@@ -672,8 +682,8 @@ struct ShipperCargoInsurance: View {
             Spacer(minLength: Space.s2)
             VStack(alignment: .trailing, spacing: 6) {
                 perLoadStatusBadge(p)
-                if let prem = p.premium, prem > 0 {
-                    Text(grouped(prem))
+                if let prem = p.premium, prem.isFinite, prem >= 0 {
+                    Text(recordedPerLoadAmount(prem))
                         .font(EType.caption.monospaced()).foregroundStyle(palette.textPrimary)
                 }
             }
@@ -682,20 +692,29 @@ struct ShipperCargoInsurance: View {
 
     private func perLoadSubline(_ p: PerLoadPolicy) -> String {
         var bits: [String] = []
-        if let cov = p.coverageAmount, cov > 0 { bits.append("\(compact(cov)) coverage") }
+        if let cov = p.coverageAmount, cov.isFinite, cov >= 0 {
+            bits.append("\(recordedPerLoadAmount(cov)) recorded coverage")
+        }
         if let c = p.commodityType, !c.isEmpty { bits.append(commodityLabel(c)) }
-        if let exp = p.expiresAt, let d = daysUntil(exp), d >= 0 { bits.append("expires \(d)d") }
+        if let exp = p.expiresAt, let d = daysUntil(exp), d >= 0 { bits.append("recorded expiry \(d)d") }
         return bits.isEmpty ? (p.policyType ?? "-") : bits.joined(separator: " · ")
     }
 
     @ViewBuilder
     private func perLoadStatusBadge(_ p: PerLoadPolicy) -> some View {
         switch (p.status ?? "").lowercased() {
-        case "active":  badgeText("ACTIVE", Brand.success)
-        case "expired": badgeText("EXPIRED", Brand.danger)
-        case "claimed": badgeText("CLAIMED", Brand.warning)
-        default:        badgeText(EusoDisplayText.token(p.status)?.uppercased() ?? "STATUS UNAVAILABLE", palette.textTertiary)
+        case "cancelled": badgeText("CANCELLED RECORD", palette.textTertiary)
+        case "expired": badgeText("EXPIRED RECORD", palette.textTertiary)
+        default: badgeText("REVIEW REQUIRED", Brand.warning)
         }
+    }
+
+    private func recordedPerLoadAmount(_ value: Double) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.minimumFractionDigits = 2
+        formatter.maximumFractionDigits = 2
+        return formatter.string(from: NSNumber(value: value)) ?? "Not recorded"
     }
 
     private var rowDivider: some View {
@@ -790,15 +809,17 @@ struct ShipperCargoInsurance: View {
                     loadId: inp.loadId
                 )
             )
+            activeQuote = nil
+            activeQuoteInputs = nil
             if result.success {
-                banner = .success("Insured · \(result.policyNumber ?? "policy active") · \(grouped(q.totalPremium)) debited")
-                activeQuote = nil
-                activeQuoteInputs = nil
+                banner = .error("A platform record was returned, not insurer binding confirmation. Review your insurance records and wallet activity.")
                 await store.refresh()
             } else {
-                banner = .error("Purchase did not complete. No charge was made.")
+                banner = .error("No binding confirmation was returned. Review your insurance records and wallet activity.")
             }
         } catch {
+            activeQuote = nil
+            activeQuoteInputs = nil
             banner = .error(error.localizedDescription)
         }
     }

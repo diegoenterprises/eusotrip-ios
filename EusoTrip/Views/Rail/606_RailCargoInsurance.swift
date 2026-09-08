@@ -22,21 +22,12 @@
 //    ctaRow      : Get quote / Purchase cover (primary · two-stage, live procs)
 //                  + Clause (secondary)
 //
-//  WIRING MANIFEST (honest · verified read-only against insurance.ts 2026-06-09):
-//    • insurance.getMyPerLoadPolicies EXISTS insurance.ts:1147  (query · live read seam)
-//        → on load(), maps the most-recent active per-load policy into the cover model
-//          (insured value = coverageAmount, premium, origin›destination quote line,
-//          REAL policy-number COI line). Empty array → honest "no policy on file"
-//          em-dash state. Error → rendered error note. NEVER an invented certificate.
-//    • insurance.getPerLoadQuote     EXISTS insurance.ts:959   (mutation · cargoValue/
-//        commodity/coverage/origin/dest) — "Get quote" re-prices the user's own most
-//        recent declared inputs (coverage/commodity/lane from their latest policy row).
-//    • insurance.purchasePerLoad     EXISTS insurance.ts:1003  (mutation) — binds the
-//        fetched quote into a real perLoadInsurancePolicies row + wallet debit; the COI
-//        number shown afterwards is the SERVER-minted policyNumber.
-//    ZERO-FALLBACK (2026-06-09): live policy / live quote / em-dash. No fabricated
-//    CIC-2026-0518 certificate, no $86,000/$142/0.17%/$500 seed.
-//    RBAC: protectedProcedure. transportMode RAIL · US (USD; per-load all-risk ICC(A)).
+//  EVIDENCE CONTRACT (2026-09-08): getMyPerLoadPolicies is an actor/company-scoped
+//  historical ledger, not issuer confirmation. Recorded amounts have no currency
+//  evidence. Missing amounts remain unknown; no deductible or COI is inferred.
+//  The current quote/purchase backend rejects unsupported issuer binding. A decoded
+//  response from an older deployment is also never treated as a binding receipt.
+//  Existing composition is retained; this repair is not native visual approval.
 //
 //  No retired names, no emoji icons, one eyebrow, one iridescent hairline.
 //  — Sole author Mike "Diego" Usoro / Eusorone Technologies, Inc.
@@ -73,6 +64,7 @@ private struct PerLoadPolicy_606: Decodable, Identifiable {
     let policyNumber: String?
     let coverageAmount: Double?
     let premium: Double?
+    let deductible: Double?
     let commodityType: String?
     let policyType: String?
     let status: String?
@@ -84,8 +76,10 @@ private struct PerLoadPolicy_606: Decodable, Identifiable {
 
 // MARK: - Model
 
-enum QuoteState_606 { case quoted, ready
-    var label: String { self == .quoted ? "QUOTED" : "READY" } }
+enum QuoteState_606 { case quoted, ready, review
+    var label: String {
+        switch self { case .quoted: return "QUOTED"; case .ready: return "READY"; case .review: return "REVIEW" }
+    } }
 
 struct QuoteLine_606: Identifiable {
     let id = UUID()
@@ -116,7 +110,7 @@ struct CargoCover_606 {
         insuredShort: "—", certStatus: "—", heroTag: "—",
         lines: [],
         premiumTotal: "—",
-        bindTerms: "no policy on file · get a quote to bind ICC(A) cover")
+        bindTerms: "No per-load evidence on file. Issuer confirmation is required for binding.")
 }
 
 // MARK: - View model (single live-read seam -> insurance.getMyPerLoadPolicies)
@@ -125,11 +119,9 @@ struct CargoCover_606 {
     @Published var c: CargoCover_606 = .none
     @Published var isLoading = false
     @Published var error: String?
-    /// true once a REAL bound policy has been mapped in; drives the policy-note wording
-    /// (bound vs. fresh quote) so the screen never claims a binding it doesn't have.
+    /// The current platform ledger cannot establish issuer binding.
     @Published var isBound = false
-    /// true while a live quote (insurance.getPerLoadQuote result) is on screen —
-    /// the CTA then binds it via insurance.purchasePerLoad.
+    /// A quote response is not a binding receipt.
     @Published var hasQuote = false
     @Published var isWorking = false
     @Published var notice: String?
@@ -145,24 +137,29 @@ struct CargoCover_606 {
     func load() async {
         isLoading = true; error = nil
         do {
-            // insurance.getMyPerLoadPolicies (query, optional input) — limit defaults to 20.
+            // insurance.getMyPerLoadPolicies accepts an object; limit defaults to 20.
             let rows: [PerLoadPolicy_606] = try await EusoTripAPI.shared.query(
                 "insurance.getMyPerLoadPolicies", input: EmptyInput())
-            latestRow = rows.first(where: { ($0.status ?? "").lowercased() == "active" }) ?? rows.first
+            latestRow = rows.first
             if let p = latestRow {
                 self.c = map(p)
-                self.isBound = ((p.status ?? "").lowercased() == "active")
+                // This ledger contains platform records, not issuer binding receipts.
+                self.isBound = false
             } else {
                 // Honest empty: no per-load policy on file — em-dash ledger.
                 self.c = .none
                 self.isBound = false
             }
             self.hasQuote = false
+            self.lastQuote = nil
         } catch {
             // Honest error: em-dash ledger + rendered error note. Never a
             // fabricated certificate or premium.
             self.c = .none
             self.isBound = false
+            self.hasQuote = false
+            self.lastQuote = nil
+            self.latestRow = nil
             self.error = (error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription
         }
         isLoading = false
@@ -170,32 +167,28 @@ struct CargoCover_606 {
 
     /// Map a real per-load policy row into the 606 cover ledger.
     private func map(_ p: PerLoadPolicy_606) -> CargoCover_606 {
-        let coverage   = p.coverageAmount ?? 0
-        let premiumVal = p.premium ?? 0
-        let deductible = coverage * 0.01            // mirrors server: coverage * 0.01
-        let rate       = coverage > 0 ? (premiumVal / coverage) * 100 : 0
         let origin     = (p.origin ?? "—").uppercased()
         let dest       = (p.destination ?? "—").uppercased()
         let policyNo   = p.policyNumber ?? "—"
-        let kind       = p.policyType ?? "All-risk"
+        let kind       = p.policyType ?? "Type not recorded"
 
         return .init(
-            insuredValue: coverage > 0 ? money(coverage) : "—",
-            premium:      premiumVal > 0 ? money(premiumVal) : "—",
-            ratePct:      rate > 0 ? String(format: "%.2f%%", rate) : "—",
-            deductible:   coverage > 0 ? money(deductible) : "—",
-            insuredShort: coverage > 0 ? shortMoney(coverage) : "—",
-            certStatus:   ((p.status ?? "").lowercased() == "active") ? "on file" : (p.status ?? "—"),
+            insuredValue: recordedAmount(p.coverageAmount),
+            premium:      recordedAmount(p.premium),
+            ratePct:      "—",
+            deductible:   recordedAmount(p.deductible),
+            insuredShort: recordedAmount(p.coverageAmount),
+            certStatus:   "Review",
             heroTag:      (p.commodityType ?? "per-load").uppercased(),
             lines: [
                 .init(glyph: "shield.lefthalf.filled", tint: info, title: "\(kind) · line-haul",
-                      detail: "\(origin) › \(dest)", state: .quoted, stateColor: info,
-                      amount: premiumVal > 0 ? money(premiumVal) : "—"),
-                .init(glyph: "doc.text", tint: success, title: "Certificate · COI",
-                      detail: policyNo, state: .ready, stateColor: success, amount: "issued")
+                      detail: "\(origin) › \(dest)", state: .review, stateColor: info,
+                      amount: recordedAmount(p.premium)),
+                .init(glyph: "doc.text", tint: info, title: "Platform reference",
+                      detail: policyNo, state: .review, stateColor: info, amount: "—")
             ],
-            premiumTotal: premiumVal > 0 ? money(premiumVal) : "—",
-            bindTerms: "clause ICC(A) · bound · \(expiryNote(p.expiresAt))")
+            premiumTotal: recordedAmount(p.premium),
+            bindTerms: "Recorded amounts; currency not recorded. These entries do not confirm bound coverage.")
     }
 
     /// Map a LIVE quote (insurance.getPerLoadQuote result) over the declared
@@ -224,7 +217,7 @@ struct CargoCover_606 {
                       detail: "issues on purchase", state: .quoted, stateColor: info, amount: "—")
             ],
             premiumTotal: total > 0 ? money(total) : "—",
-            bindTerms: "clause ICC(A) · binds on purchase · \(validityNote(q.validUntil))")
+            bindTerms: "Issuer confirmation is required. A quote alone does not establish coverage.")
     }
 
     /// Primary CTA. Stage 1 (no live quote yet): re-price the user's own most
@@ -258,7 +251,7 @@ struct CargoCover_606 {
                     let destination: String
                 }
                 struct PurchaseOut: Decodable { let success: Bool?; let policyNumber: String? }
-                let out: PurchaseOut = try await EusoTripAPI.shared.mutation(
+                let _: PurchaseOut = try await EusoTripAPI.shared.mutation(
                     "insurance.purchasePerLoad",
                     input: PurchaseIn(
                         cargoValue: coverage,
@@ -273,7 +266,7 @@ struct CargoCover_606 {
                         policyType: q.policyType ?? "All-Risk Cargo",
                         origin: basis.origin ?? "",
                         destination: basis.destination ?? ""))
-                notice = out.policyNumber.map { "Cover bound · COI \($0)" } ?? "Cover bound"
+                notice = "A platform record was returned, not insurer binding confirmation. Review insurance records and wallet activity."
                 lastQuote = nil
                 hasQuote = false
                 await load()   // re-read: the bound policy + REAL COI render from the server row
@@ -298,12 +291,23 @@ struct CargoCover_606 {
                 c = mapQuote(q, basis: basis)
             }
         } catch {
+            lastQuote = nil
+            hasQuote = false
+            isBound = false
+            c = latestRow.map { map($0) } ?? .none
             notice = (error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription
         }
         isWorking = false
     }
 
     // MARK: formatting
+    private func recordedAmount(_ value: Double?) -> String {
+        guard let value, value.isFinite, value >= 0 else { return "—" }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.maximumFractionDigits = 2
+        return formatter.string(from: NSNumber(value: value)) ?? "—"
+    }
     private func money(_ v: Double) -> String {
         let f = NumberFormatter(); f.numberStyle = .decimal; f.maximumFractionDigits = 0
         return "$" + (f.string(from: NSNumber(value: v)) ?? "0")
@@ -418,7 +422,7 @@ struct RailCargoInsurance_606: View {
     private var coverHero: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("ALL-RISK CARGO COVER · ICC(A)").font(.system(size: 9, weight: .heavy)).kerning(1.0).foregroundColor(ink.faint)
+                Text("PER-LOAD INSURANCE RECORD").font(.system(size: 9, weight: .heavy)).kerning(1.0).foregroundColor(ink.faint)
                 Spacer()
                 Text(vm.c.heroTag).font(.system(size: 9, weight: .heavy, design: .monospaced)).foregroundColor(ink.faint)
             }
@@ -427,7 +431,7 @@ struct RailCargoInsurance_606: View {
                     Text(vm.c.insuredValue).font(.system(size: 30, weight: .bold)).monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.64)
-                    Text("insured value · per-load").font(.system(size: 11)).foregroundColor(ink.sub)
+                    Text("recorded value · per-load").font(.system(size: 11)).foregroundColor(ink.sub)
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 1) {
@@ -453,7 +457,7 @@ struct RailCargoInsurance_606: View {
 
     private var coverStrip: some View {
         HStack(spacing: 0) {
-            cell("INSURED", vm.c.insuredShort)
+            cell("RECORDED", vm.c.insuredShort)
             Rectangle().fill(ink.hair).frame(width: 1, height: 30)
             cell("RATE", vm.c.ratePct)
             Rectangle().fill(ink.hair).frame(width: 1, height: 30)
@@ -497,7 +501,7 @@ struct RailCargoInsurance_606: View {
                 }
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Premium total").font(.system(size: 13, weight: .bold))
+                        Text("Recorded premium").font(.system(size: 13, weight: .bold))
                         Text(vm.c.bindTerms).font(.system(size: 10)).foregroundColor(ink.faint)
                     }
                     Spacer()
@@ -544,7 +548,7 @@ struct RailCargoInsurance_606: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Shipper of record · \(holderName)").font(.system(size: 12, weight: .semibold))
                 Text(vm.isBound ? "coverage bound"
-                     : (vm.hasQuote ? "quote ready" : "no policy on file"))
+                     : (vm.hasQuote ? "quote requires confirmation" : "binding not confirmed"))
                     .font(.system(size: 11, design: .monospaced)).foregroundColor(ink.sub)
             }
             Spacer()
@@ -677,33 +681,30 @@ struct RailCargoInsurance_606: View {
     }
 
     private var clauseStatusTitle: String {
-        if vm.isBound { return "Bound cargo clause" }
-        if vm.hasQuote { return "Quoted cargo clause" }
-        return "Cargo clause pending"
+        return vm.hasQuote ? "Quote record - unconfirmed" : "Coverage record - unconfirmed"
     }
 
     private var clauseStatusSubtitle: String {
-        if vm.isBound { return "These terms are generated from the active per-load policy on file." }
-        if vm.hasQuote { return "These terms are generated from the live quote and bind only after purchase." }
-        return "No per-load policy or quote is selected yet."
+        return "Platform records are not insurer-issued coverage terms or binding confirmation."
     }
 
     private var clausePacket: String {
         let holderName = session.user?.name ?? "Unknown holder"
         let lineText = vm.c.lines.map { "- \($0.title): \($0.amount) · \($0.detail)" }.joined(separator: "\n")
         return """
-        EusoTrip Cargo Insurance Clause Summary
+        EusoTrip Cargo Insurance Record Summary
         Holder: \(holderName)
         Status: \(clauseStatusTitle)
-        Insured value: \(vm.c.insuredValue)
-        Premium: \(vm.c.premium)
+        Binding confirmation: Not established
+        Recorded value: \(vm.c.insuredValue)
+        Recorded premium: \(vm.c.premium)
         Rate: \(vm.c.ratePct)
         Deductible: \(vm.c.deductible)
         Certificate: \(vm.c.certStatus)
         Terms: \(vm.c.bindTerms)
 
-        Quote lines:
-        \(lineText.isEmpty ? "No quote lines on file." : lineText)
+        Record lines:
+        \(lineText.isEmpty ? "No record lines on file." : lineText)
         """
     }
 }
