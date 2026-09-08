@@ -41,6 +41,7 @@ private enum PostLoadStep: Int, CaseIterable, Identifiable {
     case review    = 4
 
     var id: Int { rawValue }
+    var displayNumber: Int { rawValue }
     var label: String {
         switch self {
         case .lane:      return "LANE"
@@ -109,13 +110,17 @@ struct ShipperPostLoad: View {
     @State private var originLng: Double? = nil
     @State private var destLat: Double? = nil
     @State private var destLng: Double? = nil
-    @State private var originCountryCode: String = "US"
-    @State private var destinationCountryCode: String = "US"
+    @State private var originCountryCode: String = ""
+    @State private var destinationCountryCode: String = ""
     @State private var cargoType: ShipperAPI.CargoType = .general
     @State private var hasPickupDate: Bool = false
     @State private var pickupDate: Date = Date()
     @State private var weightText: String = ""
     @State private var rateText: String = ""
+    /// Explicit commercial terms. Country may inform a suggestion later, but
+    /// it never selects currency or pricing basis on the shipper's behalf.
+    @State private var currencyCode: String = ""
+    @State private var selectedRateUnit: String = ""
     @State private var notes: String = ""
 
     // 2026-05-17 — Multi-modal transport-mode picker on Step 1. Cascades
@@ -123,6 +128,11 @@ struct ShipperPostLoad: View {
     // when they pick rail, vessel chips when they pick vessel, etc.
     // Persists onto loads.transport_mode via shippers.create.
     @State private var transportMode: TransportMode = .truck
+
+    // Truck posts require explicit commercial detention authority. Nothing is
+    // defaulted on the user's behalf; incomplete terms remain a recoverable
+    // draft and cannot cross the wire.
+    @State private var truckDetentionTermsDraft = TruckDetentionTermsDraft()
 
     // Equipment type picker — all verticals + product types per the
     // founder's "all verticals" doctrine. The selected type is sent
@@ -206,6 +216,9 @@ struct ShipperPostLoad: View {
     @State private var commoditySearchHits: [CommodityLookupAPI.CommodityHit] = []
     @State private var isSearchingCommodity: Bool = false
     @State private var commodityLookupError: String? = nil
+    @State private var commodityLookupUnavailableReason: String? = nil
+    @State private var commoditySearchTask: Task<Void, Never>? = nil
+    @State private var commodityResponseContractVerified = false
     /// The selected non-hazmat commodity, pinned into the structured
     /// block (mirrors `ergMatch` for the hazmat branch).
     @State private var commodityMatch: CommodityLookupAPI.CommodityHit? = nil
@@ -213,6 +226,10 @@ struct ShipperPostLoad: View {
     // Reefer subform.
     @State private var reeferTempLowText:  String = ""
     @State private var reeferTempHighText: String = ""
+    /// Contract temperature basis. It starts empty because neither the
+    /// operating country nor the app may choose Fahrenheit or Celsius for
+    /// the shipper.
+    @State private var reeferTemperatureUnit: String = ""
     @State private var preCoolRequired:    Bool = false
     @State private var continuousMode:     Bool = true
 
@@ -224,6 +241,7 @@ struct ShipperPostLoad: View {
     @State private var oversizeLengthText:     String = ""
     @State private var oversizeWidthText:      String = ""
     @State private var oversizeHeightText:     String = ""
+    @State private var oversizeDimensionUnit:  DimensionUnit = .meters
     @State private var oversizePermits:        Bool = false
     @State private var permitType:             PermitType = .none
 
@@ -247,19 +265,54 @@ struct ShipperPostLoad: View {
     @State private var isAssessingPortIntelligence: Bool = false
     @State private var portIntelligenceError: String? = nil
 
+    // MARK: - Industry workflow + jurisdiction commit authority
+
+    @State private var industryCatalog: [IndustryCatalogSector] = []
+    @State private var selectedIndustrySectorId: String = ""
+    @State private var selectedIndustryWorkflowId: String = ""
+    @State private var industryTextFacts: [String: String] = [:]
+    @State private var industryNumberFacts: [String: String] = [:]
+    @State private var industryBooleanFacts: [String: Bool] = [:]
+    @State private var determinedIndustryBooleanFacts: Set<String> = []
+    @State private var industryAssessmentId: String? = nil
+    @State private var industryAssessmentStatus: String? = nil
+    @State private var industryAssessmentWarnings: [String] = []
+    @State private var industryAssessmentError: String? = nil
+    @State private var industryReviewAcknowledged = false
+    @State private var industryAssessmentRequestId = UUID()
+    @State private var isLoadingIndustryCatalog = false
+    @State private var isAssessingIndustry = false
+
+    @State private var jurisdictionPolicy: JurisdictionPolicySnapshot? = nil
+    @State private var jurisdictionPolicyError: String? = nil
+    @State private var isResolvingJurisdictionPolicy = false
+
     private struct PostLoadCountry: Identifiable {
         let code: String
         let name: String
         var id: String { code }
     }
 
-    private static let postLoadCountries: [PostLoadCountry] = Locale.isoRegionCodes
+    private static let postLoadCountries: [PostLoadCountry] = Locale.Region.isoRegions
+        .map(\.identifier)
         .filter { $0.count == 2 }
         .compactMap { code in
             guard let name = Locale.current.localizedString(forRegionCode: code) else { return nil }
             return PostLoadCountry(code: code.uppercased(), name: name)
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+    /// Ground posting is enabled only where the server has an explicit
+    /// registration and jurisdiction-policy boundary. Maritime enrollment is
+    /// worldwide, but every movement still requires a current policy receipt.
+    private static let supportedGroundCountryCodes: Set<String> = [
+        "US", "CA", "MX", "GH", "BD", "IN", "NG", "DO",
+    ]
+
+    private static let postLoadCurrencies: [String] = Locale.Currency.isoCurrencies
+        .map { $0.identifier.uppercased() }
+        .filter { $0.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil }
+        .sorted()
 
     // F-ANIMATION (2026-06-14) — founder ask: a bespoke professional
     // "Load posted" celebration, then a return to a fresh Step-1. On a
@@ -358,9 +411,16 @@ struct ShipperPostLoad: View {
         case tankerGas     = "tanker_gas"
         case powerOnly     = "power_only"
         case oversized     = "oversized"
-        // ── Truck extended (2) ────────────────────────────────────
+        // ── Truck extended + product-specific (9) ─────────────────
         case lowboy        = "lowboy"
         case hotShot       = "hot_shot"
+        case livestockCattlePot = "livestock_cattle_pot"
+        case autoCarrier        = "auto_carrier"
+        case pneumaticTank      = "pneumatic_tank"
+        case endDump            = "end_dump"
+        case waterTank          = "water_tank"
+        case logTrailer         = "log_trailer"
+        case curtainSide        = "curtain_side"
         // ── Rail (12) ──────────────────────────────────────────────
         // 2026-05-18 — expanded from 3 to 12 to match the rail SVGs
         // already on disk. Founder firing: hazmat tank cars, hoppers,
@@ -393,6 +453,8 @@ struct ShipperPostLoad: View {
 
         var id: String { rawValue }
 
+        var wireValue: String { rawValue }
+
         var label: String {
             switch self {
             case .dryVan:                return "Dry van"
@@ -409,6 +471,13 @@ struct ShipperPostLoad: View {
             case .oversized:             return "Oversized"
             case .lowboy:                return "Lowboy"
             case .hotShot:               return "Hot shot"
+            case .livestockCattlePot:    return "Livestock · Cattle pot"
+            case .autoCarrier:           return "Auto carrier"
+            case .pneumaticTank:         return "Pneumatic dry bulk"
+            case .endDump:               return "End dump"
+            case .waterTank:             return "Water tank"
+            case .logTrailer:            return "Log trailer"
+            case .curtainSide:           return "Curtain side"
             case .railTOFC:              return "Rail · TOFC"
             case .railCOFC:              return "Rail · COFC"
             case .railIntermodal:        return "Rail · Intermodal"
@@ -447,6 +516,13 @@ struct ShipperPostLoad: View {
             case .oversized:             return "arrow.up.left.and.arrow.down.right"
             case .lowboy:                return "rectangle.bottomthird.inset.filled"
             case .hotShot:               return "bolt.fill"
+            case .livestockCattlePot:    return "pawprint.fill"
+            case .autoCarrier:           return "car.2.fill"
+            case .pneumaticTank:         return "cylinder.fill"
+            case .endDump:               return "arrow.down.to.line.compact"
+            case .waterTank:             return "drop.fill"
+            case .logTrailer:            return "tree.fill"
+            case .curtainSide:           return "rectangle.portrait.on.rectangle.portrait"
             case .railTOFC:              return "tram.fill"
             case .railCOFC:              return "tram"
             case .railIntermodal:        return "cube.transparent.fill"
@@ -534,6 +610,7 @@ struct ShipperPostLoad: View {
         case feu           = "FEU"           // 40-ft container equiv (vessel)
         case teu           = "TEU"           // 20-ft container equiv (vessel)
         case pieces        = "pcs"
+        case head          = "head"          // livestock count
 
         var id: String { rawValue }
         var label: String { rawValue }
@@ -556,6 +633,7 @@ struct ShipperPostLoad: View {
             case .feu:         return "FEU (40' container)"
             case .teu:         return "TEU (20' container)"
             case .pieces:      return "Pieces"
+            case .head:        return "Head"
             }
         }
     }
@@ -607,14 +685,22 @@ struct ShipperPostLoad: View {
         }
         var hint: String {
             switch self {
-            case .none:           return "Within legal limits · no DOT filing"
-            case .tripPermit:     return "Single trip · state-by-state filing"
-            case .annualOversize: return "Annual fleet authorization · repeat lanes"
+            case .none:           return "No special authorization declared"
+            case .tripPermit:     return "Single-movement authorization"
+            case .annualOversize: return "Recurring fleet authorization"
             case .superload:      return "Route survey + escort + utility coordination"
-            case .overweightOnly: return "> 80k lb gross / axle exceedance"
-            case .hazmatRoute:    return "Hazmat-routed corridor per 49 CFR 397"
+            case .overweightOnly: return "Axle or gross-weight authorization"
+            case .hazmatRoute:    return "Dangerous-goods corridor authorization"
             }
         }
+    }
+
+    enum DimensionUnit: String, CaseIterable, Identifiable, Codable {
+        case feet = "ft"
+        case meters = "m"
+
+        var id: String { rawValue }
+        var label: String { self == .feet ? "Feet" : "Meters" }
     }
 
     /// Suggested unit options based on equipment + cargo type.
@@ -645,6 +731,18 @@ struct ShipperPostLoad: View {
             return [.barrels, .metricTons, .gallons, .liters]
         case .powerOnly:
             return [.pounds, .kilograms, .pallets]
+        case .livestockCattlePot:
+            return [.head, .pounds, .kilograms]
+        case .autoCarrier:
+            return [.pieces, .pounds, .kilograms]
+        case .pneumaticTank, .endDump:
+            return [.metricTons, .shortTons, .bushels, .kilograms]
+        case .waterTank:
+            return [.liters, .cubicMeters, .gallons, .kilograms]
+        case .logTrailer:
+            return [.bundles, .metricTons, .shortTons, .pieces]
+        case .curtainSide:
+            return [.pallets, .bundles, .kilograms, .pounds]
         case .dryVan:
             switch cargoType {
             case .general:        return [.pounds, .pallets, .cases, .kilograms]
@@ -653,6 +751,14 @@ struct ShipperPostLoad: View {
             case .oversized:      return [.pounds, .pieces, .shortTons]
             case .liquid, .gas, .chemicals, .petroleum:
                 return [.gallons, .pounds, .barrels, .liters]
+            case .livestock:      return [.head, .pounds, .kilograms]
+            case .vehicles:       return [.pieces, .pounds, .kilograms]
+            case .timber:         return [.bundles, .metricTons, .shortTons]
+            case .grain, .dryBulk:return [.metricTons, .shortTons, .bushels]
+            case .foodGrade:      return [.pallets, .cases, .kilograms, .pounds]
+            case .water:          return [.liters, .gallons, .cubicMeters]
+            case .intermodal:     return [.pounds, .kilograms, .metricTons]
+            case .cryogenic:      return [.cubicMeters, .metricTons, .kilograms]
             }
         // New cases from the 2026-05-18 enum expansion — sensible
         // defaults that match the equipment's cargo affordances.
@@ -697,18 +803,16 @@ struct ShipperPostLoad: View {
         return f
     }()
 
-    // MARK: - HERE Routing — distance + ETA estimation
+    // MARK: - Endpoint verification + post-commit route authority
     //
-    // Founder bug 2026-05-07: "the eta calculating still doesnt work
-    // mate. still missing the enhancements you made to that post a
-    // load wizard." The earlier copy promised "ETA computed · Auto-set
-    // from pickup + lane" but never actually fired a router request.
-    //
-    // Fix: when origin + destination + pickupDate are all set, hit
-    // `HereRoutingClient.route(stops:profile:)` with a standard US
-    // semi truck profile. Store the resulting distance (meters) +
-    // duration (seconds), derive the deliveryETA from pickupDate +
-    // duration, and surface real values in the delivery tile.
+    // A draft has no persisted subject identity, requirement-profile
+    // registration, graph binding, or route-plan version. This screen may
+    // geocode and preview declared endpoints, but it must not author a route
+    // or invent a "standard" asset. After shippers.create commits, the server
+    // runs purpose=posting for the exact Truck/Rail/Vessel requirements and
+    // returns explicit ready/pending truth in PostLoadAck.routePlanning.
+    // Reserved for a future server-owned draft-plan response; these remain nil
+    // today rather than presenting a client estimate as an operational plan.
     @State private var routeDistanceMeters: Int? = nil
     @State private var routeDurationSeconds: Int? = nil
     @State private var routingError: String? = nil
@@ -744,8 +848,7 @@ struct ShipperPostLoad: View {
     /// the routing call on every keystroke.
     @State private var lastRoutedKey: String = ""
 
-    /// Computed delivery ETA = pickupDate + routeDurationSeconds.
-    /// Returns nil until both values are present.
+    /// Delivery ETA exists only when a server-owned duration exists.
     private var computedDeliveryETA: Date? {
         guard hasPickupDate, let secs = routeDurationSeconds else { return nil }
         return pickupDate.addingTimeInterval(TimeInterval(secs))
@@ -769,6 +872,10 @@ struct ShipperPostLoad: View {
     }
 
     var body: some View {
+        postLoadPresentation
+    }
+
+    private var postLoadCanvas: some View {
         VStack(alignment: .leading, spacing: 0) {
             topBar
             IridescentHairline()
@@ -793,6 +900,10 @@ struct ShipperPostLoad: View {
             .allowsHitTesting(!isHydratingStoredDraft)
         }
         .screenTileRoot()
+    }
+
+    private var postLoadCelebrationAndEndpointReactions: some View {
+        postLoadCanvas
         // F-ANIMATION (2026-06-14) — bespoke "Load posted" celebration on
         // top of the wizard. Push-nav surface keeps its chrome; the overlay
         // is a brand-native full-bleed cover that auto-returns to a fresh
@@ -801,16 +912,16 @@ struct ShipperPostLoad: View {
             if showPostedCelebration, let ack = lastSuccess {
                 PostLoadPostedCelebration(
                     loadNumber: ack.loadNumber,
+                    headline: "Load posted",
+                    subline: postingCelebrationSubline(ack),
                     onContinue: finishCelebrationAndReset
                 )
                 .transition(.opacity)
                 .zIndex(50)
             }
         }
-        // Re-fire HERE Routing whenever the lane endpoints' lat/lng
-        // change. Address-field selection populates these and bumps
-        // a rebuild; we reactively trigger the route computation so
-        // the delivery tile populates as soon as a valid lane exists.
+        // Re-verify declared endpoints whenever address selection changes.
+        // No pre-persistence client route is authored here.
         .onChange(of: originLat) { _, _ in recomputeETAIfReady() }
         .onChange(of: originLng) { _, _ in recomputeETAIfReady() }
         .onChange(of: destLat)   { _, _ in recomputeETAIfReady() }
@@ -821,20 +932,53 @@ struct ShipperPostLoad: View {
         // text inline.
         .onChange(of: origin)      { _, _ in recomputeETAIfReady() }
         .onChange(of: destination) { _, _ in recomputeETAIfReady() }
-        .onChange(of: transportMode) { _, _ in recomputeETAIfReady() }
+    }
+
+    private var postLoadCountryAndModeReactions: some View {
+        postLoadCelebrationAndEndpointReactions
+        .onChange(of: originCountryCode) { _, _ in
+            reconcileCountrySensitiveRequirements()
+        }
+        .onChange(of: destinationCountryCode) { _, _ in
+            reconcileCountrySensitiveRequirements()
+        }
+        .onChange(of: transportMode) { _, _ in
+            recomputeETAIfReady()
+            reconcileCommercialBasis()
+            reconcileIndustrySelection()
+        }
+        .onChange(of: equipmentType) { _, _ in reconcileCommercialBasis() }
+    }
+
+    private var postLoadUnitAndRateReactions: some View {
+        postLoadCountryAndModeReactions
+        .onChange(of: reeferTemperatureUnit) { oldValue, newValue in
+            reconcileReeferTemperatureUnit(from: oldValue, to: newValue)
+        }
+        .onChange(of: oversizeDimensionUnit) { oldValue, newValue in
+            convertOversizeDimensions(from: oldValue, to: newValue)
+        }
+        .onChange(of: currencyCode) { _, _ in recomputeRateCompareIfReady() }
+        .onChange(of: selectedRateUnit) { _, _ in recomputeRateCompareIfReady() }
+        .onChange(of: industryAuthorityDigest) { _, _ in invalidateCommitAuthority() }
         // Rate compare fires when posted rate or cargo type changes —
         // independent of routing, so the meter updates without
         // re-geocoding.
         .onChange(of: rateText)  { _, _ in recomputeRateCompareIfReady() }
         .onChange(of: cargoType) { _, _ in recomputeRateCompareIfReady() }
+    }
+
+    private var postLoadLifecycleReactions: some View {
+        postLoadUnitAndRateReactions
         // Hydrate any in-progress draft on first appear (crash
         // recovery + iCloud cross-device continuity). Skip on
         // subsequent appears so navigating back to step 1 doesn't
         // wipe in-progress edits.
         .onAppear {
-            if !didHydrateDraft, draftHydrationTask == nil {
-                hydrateDraftIfPresent()
-            }
+            hydrateDraftOnFirstAppearanceIfNeeded()
+        }
+        .task {
+            await loadIndustryCatalogIfNeeded()
         }
         // Cancel the pending debounced-persist work item on dismiss.
         // Navigating BACK tears down this view while a 0.7s
@@ -843,11 +987,7 @@ struct ShipperPostLoad: View {
         // back in post load"). Mirror the `voice.cancel()` teardown
         // pattern in 053_ESangDispatchChat.
         .onDisappear {
-            draftPersistWork?.cancel()
-            cancelDraftHydration()
-            rateCompareTask?.cancel()
-            rateCompareTask = nil
-            isComparingRate = false
+            tearDownTransientPostLoadWork()
         }
         // Autosave on every meaningful field change. Collapsed into
         // a single onChange driven by `autosaveDigest` (a hash of
@@ -873,6 +1013,10 @@ struct ShipperPostLoad: View {
         )) { _ in
             hydrateDraftIfPresent()
         }
+    }
+
+    private var postLoadPresentation: some View {
+        postLoadLifecycleReactions
         // ERG search sheet (typeahead by name)
         .sheet(isPresented: $showErgSearchSheet) { ergSearchSheet }
         // Commodity search sheet (non-hazmat ERG-parity typeahead)
@@ -1073,8 +1217,22 @@ struct ShipperPostLoad: View {
                             commoditySearchRow(hit)
                         }
                         .buttonStyle(.plain)
+                        .disabled(!isCommodityHitSelectable(hit))
+                        .accessibilityHint(isCommodityHitSelectable(hit)
+                            ? "Use this evidence-backed product profile."
+                            : commodityHitSelectionBlockReason(hit))
                     }
-                    if commoditySearchHits.isEmpty && !commoditySearchQuery.isEmpty && !isSearchingCommodity {
+                    if let err = commodityLookupError, !isSearchingCommodity {
+                        Text(err)
+                            .font(EType.caption)
+                            .foregroundStyle(Brand.danger)
+                            .padding(.top, Space.s3)
+                    } else if let reason = commodityLookupUnavailableReason, !isSearchingCommodity {
+                        Text(reason)
+                            .font(EType.caption)
+                            .foregroundStyle(Brand.warning)
+                            .padding(.top, Space.s3)
+                    } else if commoditySearchHits.isEmpty && !commoditySearchQuery.isEmpty && !isSearchingCommodity {
                         Text("No commodity match for '\(commoditySearchQuery)'")
                             .font(EType.caption)
                             .foregroundStyle(palette.textTertiary)
@@ -1086,6 +1244,12 @@ struct ShipperPostLoad: View {
         }
         .padding(Space.s5)
         .background(palette.bgPrimary)
+        .onDisappear {
+            commoditySearchTask?.cancel()
+            commoditySearchTask = nil
+            isSearchingCommodity = false
+            commodityResponseContractVerified = false
+        }
     }
 
     @ViewBuilder
@@ -1100,7 +1264,7 @@ struct ShipperPostLoad: View {
                     }
                     if let cat = hit.category, !cat.isEmpty {
                         Text(cat)
-                            .font(.system(size: 9, weight: .heavy)).tracking(0.4)
+                            .font(EType.micro)
                             .foregroundStyle(palette.textSecondary)
                     }
                 }
@@ -1112,6 +1276,10 @@ struct ShipperPostLoad: View {
                     .font(EType.caption)
                     .foregroundStyle(palette.textSecondary)
                     .lineLimit(1)
+                Text(commodityEvidenceSubtitle(hit))
+                    .font(EType.caption)
+                    .foregroundStyle(isCommodityHitSelectable(hit) ? palette.textTertiary : Brand.warning)
+                    .lineLimit(2)
             }
             Spacer(minLength: 0)
             Image(systemName: "chevron.right")
@@ -1123,6 +1291,7 @@ struct ShipperPostLoad: View {
         .overlay(RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
                     .strokeBorder(palette.borderFaint))
         .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .opacity(isCommodityHitSelectable(hit) ? 1 : 0.72)
     }
 
     // MARK: - Templates picker sheet (loadTemplates.list)
@@ -1380,7 +1549,7 @@ struct ShipperPostLoad: View {
                     .foregroundStyle(prefillAcknowledged ? palette.textSecondary : Brand.warning)
                 Spacer(minLength: 0)
                 if let t = prefillBannerType {
-                    Text(t.replacingOccurrences(of: "_", with: " ").uppercased())
+                    Text((EusoDisplayText.token(t) ?? "Scan type unavailable").uppercased())
                         .font(.system(size: 9, weight: .heavy)).tracking(0.6)
                         .foregroundStyle(palette.textSecondary)
                 }
@@ -1784,11 +1953,11 @@ struct ShipperPostLoad: View {
     // MARK: - Draft autosave + iCloud KVS continuity
 
     /// JSON-encodable snapshot of every field the wizard captures.
-    /// Bumped to `v: 2` when adding ERG/equipment fields beyond the
-    /// original lane/cargo/rate set so older drafts in storage decode
-    /// gracefully (missing fields become defaults).
+    /// Version 7 adds an explicit oversize-dimension unit. The custom decoder
+    /// treats v1-v6 dimensions as feet because that was the only prior UI, so
+    /// draft can still resume instead of failing on a newly required key.
     private struct PostLoadDraftSnapshot: Codable, Sendable {
-        var v: Int = 2
+        var v: Int = 7
         var origin: String = ""
         var destination: String = ""
         var originLat: Double? = nil
@@ -1803,6 +1972,8 @@ struct ShipperPostLoad: View {
         var pickupDateUnix: Double = 0
         var weightText: String = ""
         var rateText: String = ""
+        var currencyCode: String = ""
+        var selectedRateUnit: String = ""
         var notes: String = ""
         var unNumber: String = ""
         var hazmatClass: String = ""
@@ -1812,6 +1983,7 @@ struct ShipperPostLoad: View {
         var tankerFitting: String = ""
         var reeferTempLowText: String = ""
         var reeferTempHighText: String = ""
+        var reeferTemperatureUnit: String = ""
         var preCoolRequired: Bool = false
         var continuousMode: Bool = true
         var flatbedStraps: Bool = false
@@ -1821,6 +1993,7 @@ struct ShipperPostLoad: View {
         var oversizeLengthText: String = ""
         var oversizeWidthText: String = ""
         var oversizeHeightText: String = ""
+        var oversizeDimensionUnitRaw: String = "m"
         var oversizePermits: Bool = false
         var permitTypeRaw: String = "none"
         var weightUnitRaw: String = "lbs"
@@ -1832,6 +2005,116 @@ struct ShipperPostLoad: View {
         // the default value and the post-hydrate equipment-compat
         // check below snaps equipment to a mode-coherent option.
         var transportModeRaw: String = "truck"
+        // v4 (2026-08-23) - raw commercial terms, including incomplete input,
+        // so a phone death never discards negotiation work. Nil means the
+        // draft predates explicit truck detention terms.
+        var truckDetentionTermsDraft: TruckDetentionTermsDraft? = nil
+        // v6 — persist the user's operating-workflow answers, never a prior
+        // assessment receipt. The server re-assesses these facts on review and
+        // again at commit time.
+        var selectedIndustrySectorId: String = ""
+        var selectedIndustryWorkflowId: String = ""
+        var industryTextFacts: [String: String] = [:]
+        var industryNumberFacts: [String: String] = [:]
+        var industryBooleanFacts: [String: Bool] = [:]
+        var determinedIndustryBooleanFacts: [String] = []
+
+        private enum CodingKeys: String, CodingKey {
+            case v, origin, destination, originLat, originLng, destLat, destLng
+            case originCountryCode, destinationCountryCode, cargoTypeRaw, equipmentTypeRaw
+            case hasPickupDate, pickupDateUnix, weightText, rateText, currencyCode
+            case selectedRateUnit, notes
+            case unNumber, hazmatClass, packingGroup, properShippingName
+            case tankerHoseSpec, tankerFitting, reeferTempLowText, reeferTempHighText
+            case reeferTemperatureUnit
+            case preCoolRequired, continuousMode, flatbedStraps, flatbedTarps
+            case flatbedChains, flatbedEdgeProtectors, oversizeLengthText
+            case oversizeWidthText, oversizeHeightText, oversizeDimensionUnitRaw
+            case oversizePermits, permitTypeRaw
+            case weightUnitRaw, savedAt, transportModeRaw, truckDetentionTermsDraft
+            case selectedIndustrySectorId, selectedIndustryWorkflowId
+            case industryTextFacts, industryNumberFacts, industryBooleanFacts
+            case determinedIndustryBooleanFacts
+        }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            v = try c.decodeIfPresent(Int.self, forKey: .v) ?? 1
+            origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? ""
+            destination = try c.decodeIfPresent(String.self, forKey: .destination) ?? ""
+            originLat = try c.decodeIfPresent(Double.self, forKey: .originLat)
+            originLng = try c.decodeIfPresent(Double.self, forKey: .originLng)
+            destLat = try c.decodeIfPresent(Double.self, forKey: .destLat)
+            destLng = try c.decodeIfPresent(Double.self, forKey: .destLng)
+            originCountryCode = try c.decodeIfPresent(String.self, forKey: .originCountryCode)
+            destinationCountryCode = try c.decodeIfPresent(String.self, forKey: .destinationCountryCode)
+            cargoTypeRaw = try c.decodeIfPresent(String.self, forKey: .cargoTypeRaw) ?? "general"
+            equipmentTypeRaw = try c.decodeIfPresent(String.self, forKey: .equipmentTypeRaw) ?? "dry_van"
+            hasPickupDate = try c.decodeIfPresent(Bool.self, forKey: .hasPickupDate) ?? false
+            pickupDateUnix = try c.decodeIfPresent(Double.self, forKey: .pickupDateUnix) ?? 0
+            weightText = try c.decodeIfPresent(String.self, forKey: .weightText) ?? ""
+            rateText = try c.decodeIfPresent(String.self, forKey: .rateText) ?? ""
+            currencyCode = try c.decodeIfPresent(String.self, forKey: .currencyCode) ?? ""
+            selectedRateUnit = try c.decodeIfPresent(String.self, forKey: .selectedRateUnit) ?? ""
+            notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+            unNumber = try c.decodeIfPresent(String.self, forKey: .unNumber) ?? ""
+            hazmatClass = try c.decodeIfPresent(String.self, forKey: .hazmatClass) ?? ""
+            packingGroup = try c.decodeIfPresent(String.self, forKey: .packingGroup) ?? ""
+            properShippingName = try c.decodeIfPresent(String.self, forKey: .properShippingName) ?? ""
+            tankerHoseSpec = try c.decodeIfPresent(String.self, forKey: .tankerHoseSpec) ?? ""
+            tankerFitting = try c.decodeIfPresent(String.self, forKey: .tankerFitting) ?? ""
+            reeferTempLowText = try c.decodeIfPresent(String.self, forKey: .reeferTempLowText) ?? ""
+            reeferTempHighText = try c.decodeIfPresent(String.self, forKey: .reeferTempHighText) ?? ""
+            reeferTemperatureUnit = try c.decodeIfPresent(String.self, forKey: .reeferTemperatureUnit) ?? ""
+            preCoolRequired = try c.decodeIfPresent(Bool.self, forKey: .preCoolRequired) ?? false
+            continuousMode = try c.decodeIfPresent(Bool.self, forKey: .continuousMode) ?? true
+            flatbedStraps = try c.decodeIfPresent(Bool.self, forKey: .flatbedStraps) ?? false
+            flatbedTarps = try c.decodeIfPresent(Bool.self, forKey: .flatbedTarps) ?? false
+            flatbedChains = try c.decodeIfPresent(Bool.self, forKey: .flatbedChains) ?? false
+            flatbedEdgeProtectors = try c.decodeIfPresent(Bool.self, forKey: .flatbedEdgeProtectors) ?? false
+            oversizeLengthText = try c.decodeIfPresent(String.self, forKey: .oversizeLengthText) ?? ""
+            oversizeWidthText = try c.decodeIfPresent(String.self, forKey: .oversizeWidthText) ?? ""
+            oversizeHeightText = try c.decodeIfPresent(String.self, forKey: .oversizeHeightText) ?? ""
+            oversizeDimensionUnitRaw = try c.decodeIfPresent(
+                String.self,
+                forKey: .oversizeDimensionUnitRaw
+            ) ?? (v <= 6 ? "ft" : "m")
+            oversizePermits = try c.decodeIfPresent(Bool.self, forKey: .oversizePermits) ?? false
+            permitTypeRaw = try c.decodeIfPresent(String.self, forKey: .permitTypeRaw) ?? "none"
+            weightUnitRaw = try c.decodeIfPresent(String.self, forKey: .weightUnitRaw) ?? "lbs"
+            savedAt = try c.decodeIfPresent(Double.self, forKey: .savedAt) ?? 0
+            transportModeRaw = try c.decodeIfPresent(String.self, forKey: .transportModeRaw) ?? "truck"
+            truckDetentionTermsDraft = try c.decodeIfPresent(
+                TruckDetentionTermsDraft.self,
+                forKey: .truckDetentionTermsDraft
+            )
+            selectedIndustrySectorId = try c.decodeIfPresent(
+                String.self,
+                forKey: .selectedIndustrySectorId
+            ) ?? ""
+            selectedIndustryWorkflowId = try c.decodeIfPresent(
+                String.self,
+                forKey: .selectedIndustryWorkflowId
+            ) ?? ""
+            industryTextFacts = try c.decodeIfPresent(
+                [String: String].self,
+                forKey: .industryTextFacts
+            ) ?? [:]
+            industryNumberFacts = try c.decodeIfPresent(
+                [String: String].self,
+                forKey: .industryNumberFacts
+            ) ?? [:]
+            industryBooleanFacts = try c.decodeIfPresent(
+                [String: Bool].self,
+                forKey: .industryBooleanFacts
+            ) ?? [:]
+            determinedIndustryBooleanFacts = try c.decodeIfPresent(
+                [String].self,
+                forKey: .determinedIndustryBooleanFacts
+            ) ?? []
+        }
     }
 
     /// Single hash of every autosaved field. Drives one `.onChange`
@@ -1854,6 +2137,8 @@ struct ShipperPostLoad: View {
         s += String(Int(pickupDate.timeIntervalSince1970)); s += "|"
         s += weightText; s += "|"
         s += rateText; s += "|"
+        s += currencyCode; s += "|"
+        s += selectedRateUnit; s += "|"
         s += notes; s += "|"
         s += unNumber; s += "|"
         s += hazmatClass; s += "|"
@@ -1863,6 +2148,7 @@ struct ShipperPostLoad: View {
         s += tankerFitting; s += "|"
         s += reeferTempLowText; s += "|"
         s += reeferTempHighText; s += "|"
+        s += reeferTemperatureUnit; s += "|"
         s += String(preCoolRequired); s += "|"
         s += String(continuousMode); s += "|"
         s += String(flatbedStraps); s += "|"
@@ -1872,9 +2158,27 @@ struct ShipperPostLoad: View {
         s += oversizeLengthText; s += "|"
         s += oversizeWidthText; s += "|"
         s += oversizeHeightText; s += "|"
+        s += oversizeDimensionUnit.rawValue; s += "|"
         s += String(oversizePermits); s += "|"
         s += permitType.rawValue; s += "|"
-        s += weightUnit.rawValue
+        s += weightUnit.rawValue; s += "|"
+        s += transportMode.rawValue; s += "|"
+        s += truckDetentionTermsDraft.currency?.rawValue ?? ""; s += "|"
+        s += truckDetentionTermsDraft.freeTimeMinutes; s += "|"
+        s += truckDetentionTermsDraft.rateAmount; s += "|"
+        s += truckDetentionTermsDraft.billingIncrementMinutes; s += "|"
+        s += truckDetentionTermsDraft.roundingRule?.rawValue ?? ""; s += "|"
+        s += truckDetentionTermsDraft.suspensionRule?.rawValue ?? ""; s += "|"
+        s += truckDetentionTermsDraft.excludedSharePercent; s += "|"
+        s += selectedIndustrySectorId; s += "|"
+        s += selectedIndustryWorkflowId; s += "|"
+        s += industryTextFacts.sorted(by: { $0.key < $1.key })
+            .map { "\($0.key)=\($0.value)" }.joined(separator: ","); s += "|"
+        s += industryNumberFacts.sorted(by: { $0.key < $1.key })
+            .map { "\($0.key)=\($0.value)" }.joined(separator: ","); s += "|"
+        s += determinedIndustryBooleanFacts.sorted().map {
+            "\($0)=\(industryBooleanFacts[$0].map { String($0) } ?? "")"
+        }.joined(separator: ",")
         return s
     }
 
@@ -1902,44 +2206,56 @@ struct ShipperPostLoad: View {
 
     private func persistDraft() {
         guard didHydrateDraft else { return }   // skip on first hydrate pass
-        let snap = PostLoadDraftSnapshot(
-            v: 2,
-            origin: origin,
-            destination: destination,
-            originLat: originLat, originLng: originLng,
-            destLat: destLat, destLng: destLng,
-            originCountryCode: originCountryCode,
-            destinationCountryCode: destinationCountryCode,
-            cargoTypeRaw: cargoType.rawValue,
-            equipmentTypeRaw: equipmentType.rawValue,
-            hasPickupDate: hasPickupDate,
-            pickupDateUnix: pickupDate.timeIntervalSince1970,
-            weightText: weightText,
-            rateText: rateText,
-            notes: notes,
-            unNumber: unNumber,
-            hazmatClass: hazmatClass,
-            packingGroup: packingGroup,
-            properShippingName: properShippingName,
-            tankerHoseSpec: tankerHoseSpec,
-            tankerFitting: tankerFitting,
-            reeferTempLowText: reeferTempLowText,
-            reeferTempHighText: reeferTempHighText,
-            preCoolRequired: preCoolRequired,
-            continuousMode: continuousMode,
-            flatbedStraps: flatbedStraps,
-            flatbedTarps: flatbedTarps,
-            flatbedChains: flatbedChains,
-            flatbedEdgeProtectors: flatbedEdgeProtectors,
-            oversizeLengthText: oversizeLengthText,
-            oversizeWidthText: oversizeWidthText,
-            oversizeHeightText: oversizeHeightText,
-            oversizePermits: oversizePermits,
-            permitTypeRaw: permitType.rawValue,
-            weightUnitRaw: weightUnit.rawValue,
-            savedAt: Date().timeIntervalSince1970,
-            transportModeRaw: transportMode.rawValue
-        )
+        var snap = PostLoadDraftSnapshot()
+        snap.v = 7
+        snap.origin = origin
+        snap.destination = destination
+        snap.originLat = originLat
+        snap.originLng = originLng
+        snap.destLat = destLat
+        snap.destLng = destLng
+        snap.originCountryCode = originCountryCode
+        snap.destinationCountryCode = destinationCountryCode
+        snap.cargoTypeRaw = cargoType.rawValue
+        snap.equipmentTypeRaw = equipmentType.rawValue
+        snap.hasPickupDate = hasPickupDate
+        snap.pickupDateUnix = pickupDate.timeIntervalSince1970
+        snap.weightText = weightText
+        snap.rateText = rateText
+        snap.currencyCode = currencyCode
+        snap.selectedRateUnit = selectedRateUnit
+        snap.notes = notes
+        snap.unNumber = unNumber
+        snap.hazmatClass = hazmatClass
+        snap.packingGroup = packingGroup
+        snap.properShippingName = properShippingName
+        snap.tankerHoseSpec = tankerHoseSpec
+        snap.tankerFitting = tankerFitting
+        snap.reeferTempLowText = reeferTempLowText
+        snap.reeferTempHighText = reeferTempHighText
+        snap.reeferTemperatureUnit = reeferTemperatureUnit
+        snap.preCoolRequired = preCoolRequired
+        snap.continuousMode = continuousMode
+        snap.flatbedStraps = flatbedStraps
+        snap.flatbedTarps = flatbedTarps
+        snap.flatbedChains = flatbedChains
+        snap.flatbedEdgeProtectors = flatbedEdgeProtectors
+        snap.oversizeLengthText = oversizeLengthText
+        snap.oversizeWidthText = oversizeWidthText
+        snap.oversizeHeightText = oversizeHeightText
+        snap.oversizeDimensionUnitRaw = oversizeDimensionUnit.rawValue
+        snap.oversizePermits = oversizePermits
+        snap.permitTypeRaw = permitType.rawValue
+        snap.weightUnitRaw = weightUnit.rawValue
+        snap.savedAt = Date().timeIntervalSince1970
+        snap.transportModeRaw = transportMode.rawValue
+        snap.truckDetentionTermsDraft = truckDetentionTermsDraft
+        snap.selectedIndustrySectorId = selectedIndustrySectorId
+        snap.selectedIndustryWorkflowId = selectedIndustryWorkflowId
+        snap.industryTextFacts = industryTextFacts
+        snap.industryNumberFacts = industryNumberFacts
+        snap.industryBooleanFacts = industryBooleanFacts
+        snap.determinedIndustryBooleanFacts = determinedIndustryBooleanFacts.sorted()
         lastHydratedDraftSavedAt = max(lastHydratedDraftSavedAt, snap.savedAt)
         // The snapshot was built on the main actor above because it reads
         // SwiftUI @State. Everything below — JSON encode, UserDefaults, and
@@ -1970,6 +2286,19 @@ struct ShipperPostLoad: View {
                 PostLoadDraftPersistence.removeDraftData(for: key)
             }
         }
+    }
+
+    private func hydrateDraftOnFirstAppearanceIfNeeded() {
+        guard !didHydrateDraft, draftHydrationTask == nil else { return }
+        hydrateDraftIfPresent()
+    }
+
+    private func tearDownTransientPostLoadWork() {
+        draftPersistWork?.cancel()
+        cancelDraftHydration()
+        rateCompareTask?.cancel()
+        rateCompareTask = nil
+        isComparingRate = false
     }
 
     private func hydrateDraftIfPresent() {
@@ -2029,8 +2358,8 @@ struct ShipperPostLoad: View {
         destination = snap.destination
         originLat = snap.originLat; originLng = snap.originLng
         destLat = snap.destLat; destLng = snap.destLng
-        originCountryCode = snap.originCountryCode ?? "US"
-        destinationCountryCode = snap.destinationCountryCode ?? "US"
+        originCountryCode = snap.originCountryCode ?? ""
+        destinationCountryCode = snap.destinationCountryCode ?? ""
         cargoType = ShipperAPI.CargoType(rawValue: snap.cargoTypeRaw) ?? .general
         equipmentType = EquipmentChoice(rawValue: snap.equipmentTypeRaw) ?? .dryVan
         hasPickupDate = snap.hasPickupDate
@@ -2048,6 +2377,9 @@ struct ShipperPostLoad: View {
         }
         weightText = snap.weightText
         rateText = snap.rateText
+        currencyCode = snap.currencyCode
+        selectedRateUnit = snap.selectedRateUnit
+        reconcileCommercialBasis()
         notes = snap.notes
         unNumber = snap.unNumber
         hazmatClass = snap.hazmatClass
@@ -2057,6 +2389,10 @@ struct ShipperPostLoad: View {
         tankerFitting = snap.tankerFitting
         reeferTempLowText = snap.reeferTempLowText
         reeferTempHighText = snap.reeferTempHighText
+        reeferTemperatureUnit = snap.v < 6
+            && (!snap.reeferTempLowText.isEmpty || !snap.reeferTempHighText.isEmpty)
+            ? "F"
+            : snap.reeferTemperatureUnit
         preCoolRequired = snap.preCoolRequired
         continuousMode = snap.continuousMode
         flatbedStraps = snap.flatbedStraps
@@ -2066,6 +2402,8 @@ struct ShipperPostLoad: View {
         oversizeLengthText = snap.oversizeLengthText
         oversizeWidthText = snap.oversizeWidthText
         oversizeHeightText = snap.oversizeHeightText
+        oversizeDimensionUnit = DimensionUnit(rawValue: snap.oversizeDimensionUnitRaw)
+            ?? (snap.v <= 6 ? .feet : .meters)
         oversizePermits = snap.oversizePermits
         if let pt = PermitType(rawValue: snap.permitTypeRaw) {
             permitType = pt
@@ -2078,6 +2416,13 @@ struct ShipperPostLoad: View {
         if let restoredMode = TransportMode(rawValue: snap.transportModeRaw) {
             transportMode = restoredMode
         }
+        truckDetentionTermsDraft = snap.truckDetentionTermsDraft ?? TruckDetentionTermsDraft()
+        selectedIndustrySectorId = snap.selectedIndustrySectorId
+        selectedIndustryWorkflowId = snap.selectedIndustryWorkflowId
+        industryTextFacts = snap.industryTextFacts
+        industryNumberFacts = snap.industryNumberFacts
+        industryBooleanFacts = snap.industryBooleanFacts
+        determinedIndustryBooleanFacts = Set(snap.determinedIndustryBooleanFacts)
         // Post-hydrate safety net — if the restored equipmentType is
         // not mode-compatible (e.g. v1/v2 draft with vesselBulk +
         // default truck mode), snap to the mode's canonical default.
@@ -2108,7 +2453,7 @@ struct ShipperPostLoad: View {
     private var topBar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                EusoTripEyebrow(verbatim: "SHIPPER · POST A LOAD · STEP \(step.rawValue) / \(PostLoadStep.allCases.count)")
+                EusoTripEyebrow(verbatim: "SHIPPER · POST A LOAD · STEP \(step.displayNumber) / \(PostLoadStep.allCases.count)")
                     .font(EType.micro).tracking(1.0)
                     .foregroundStyle(LinearGradient.primary)
                 Spacer()
@@ -2258,24 +2603,26 @@ struct ShipperPostLoad: View {
                     .font(.system(size: 11, weight: .heavy))
                     .foregroundStyle(.white)
             } else {
-                Text("\(s.rawValue)")
+                Text("\(s.displayNumber)")
                     .font(.system(size: 12, weight: .heavy))
                     .foregroundStyle(isActive ? .white : palette.textTertiary)
             }
         }
-        .accessibilityLabel("Step \(s.rawValue) of \(PostLoadStep.allCases.count)" +
+        .accessibilityLabel("Step \(s.displayNumber) of \(PostLoadStep.allCases.count)" +
                             (isActive ? ", current" : isComplete ? ", complete" : ""))
     }
 
     // MARK: - Step body switch
 
-    @ViewBuilder
-    private var stepBody: some View {
+    /// Keep the active wizard step behind a stable runtime type. Without this
+    /// boundary, Swift must materialize one conditional type containing every
+    /// large step before it can render the selected branch.
+    private var stepBody: AnyView {
         switch step {
-        case .lane:      laneStepBody
-        case .equipment: equipmentStepBody
-        case .pricing:   pricingStepBody
-        case .review:    reviewStepBody
+        case .lane:      return AnyView(laneStepBody)
+        case .equipment: return equipmentStepBody
+        case .pricing:   return AnyView(pricingStepBody)
+        case .review:    return AnyView(reviewStepBody)
         }
     }
 
@@ -2291,8 +2638,9 @@ struct ShipperPostLoad: View {
                 templateAckBanner(toast)
             }
             laneSection
+            modePickerSection
+            postingMapPreview
             routeMetaPill
-            modePickerSection      // 2026-05-17 — Google-Maps-style picker
             scheduleSection
         }
     }
@@ -2315,9 +2663,11 @@ struct ShipperPostLoad: View {
                     .font(EType.micro).tracking(0.6)
                     .foregroundStyle(palette.textTertiary)
                 Spacer(minLength: 0)
-                Text(transportMode.nativeRateUnit)
+                Text(modeCountrySummary)
                     .font(.system(size: 8, weight: .heavy, design: .monospaced)).tracking(0.4)
                     .foregroundStyle(palette.textTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
             }
             VStack(spacing: 6) {
                 ForEach(TransportMode.allCases) { mode in
@@ -2382,10 +2732,73 @@ struct ShipperPostLoad: View {
 
     private func modeSubtitle(_ mode: TransportMode) -> String {
         switch mode {
-        case .truck:  return "Door-to-door · 1–3 days · highest cost/ton"
-        case .rail:   return "Carload + intermodal · 3–7 days · ¼ of truck cost"
-        case .vessel: return "Port-to-port · 5–40 days · cheapest per ton-mile"
-        case .barge:  return "Inland waterway · 5–14 days · lowest $/ton bulk"
+        case .truck:  return "Road · door-to-door · lane rules verified"
+        case .rail:   return "Rail · carload or intermodal · handoffs verified"
+        case .vessel: return "Ocean · port-to-port · voyage authority required"
+        case .barge:  return "Inland waterway · active Vessel product required"
+        }
+    }
+
+    private var modeCountrySummary: String {
+        let originCode = originCountryCode.uppercased()
+        let destinationCode = destinationCountryCode.uppercased()
+        guard originCode.count == 2, destinationCode.count == 2 else {
+            return transportMode == .truck || transportMode == .rail
+                ? "8 GROUND COUNTRIES"
+                : "WORLDWIDE"
+        }
+        guard countriesAvailableForPosting.contains(where: { $0.code == originCode }),
+              countriesAvailableForPosting.contains(where: { $0.code == destinationCode }) else {
+            return "COUNTRY NOT AVAILABLE"
+        }
+        return "\(originCode) → \(destinationCode)"
+    }
+
+    private var originISOCode: String {
+        originCountryCode.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var destinationISOCode: String {
+        destinationCountryCode.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Country-specific credential sets apply only to the portion of a lane
+    /// that actually touches that jurisdiction. Every other lane is governed
+    /// by the checksum-bound policy receipt resolved at review.
+    private var laneUsesUSRoadRules: Bool {
+        transportMode == .truck && (originISOCode == "US" || destinationISOCode == "US")
+    }
+
+    private var laneUsesUSRailRules: Bool {
+        transportMode == .rail && (originISOCode == "US" || destinationISOCode == "US")
+    }
+
+    private var laneUsesUSInlandRules: Bool {
+        transportMode == .barge && (originISOCode == "US" || destinationISOCode == "US")
+    }
+
+    private var laneCountryPath: String {
+        guard originISOCode.count == 2, destinationISOCode.count == 2 else {
+            return "Declared countries"
+        }
+        return "\(originISOCode) → \(destinationISOCode)"
+    }
+
+    private func reconcileCountrySensitiveRequirements() {
+        if !laneUsesUSRoadRules {
+            catalystEndorsements.removeAll()
+            catalystMinSafetyScore = 80
+        }
+        if !laneUsesUSRailRules {
+            catalystRailRequirements.removeAll()
+        }
+        if !laneUsesUSInlandRules {
+            catalystBargeRequirements.removeAll()
+        }
+        if oversizeLengthText.isEmpty,
+           oversizeWidthText.isEmpty,
+           oversizeHeightText.isEmpty {
+            oversizeDimensionUnit = originISOCode == "US" ? .feet : .meters
         }
     }
 
@@ -2488,7 +2901,12 @@ struct ShipperPostLoad: View {
                 )
                 .disabled(isSubmitting)
                 Picker("Country", selection: countryCode) {
-                    ForEach(Self.postLoadCountries) { country in
+                    Text("Choose country").tag("")
+                    if let retained = retainedUnavailableCountry(countryCode.wrappedValue) {
+                        Text("\(retained.code) · unavailable for \(transportMode.displayName)")
+                            .tag(retained.code)
+                    }
+                    ForEach(countriesAvailableForPosting) { country in
                         Text("\(country.code) · \(country.name)").tag(country.code)
                     }
                 }
@@ -2500,6 +2918,26 @@ struct ShipperPostLoad: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var countriesAvailableForPosting: [PostLoadCountry] {
+        switch transportMode {
+        case .truck, .rail:
+            return Self.postLoadCountries.filter {
+                Self.supportedGroundCountryCodes.contains($0.code)
+            }
+        case .vessel, .barge:
+            return Self.postLoadCountries
+        }
+    }
+
+    private func retainedUnavailableCountry(_ rawCode: String) -> PostLoadCountry? {
+        let code = rawCode.uppercased()
+        guard !code.isEmpty,
+              !countriesAvailableForPosting.contains(where: { $0.code == code }) else {
+            return nil
+        }
+        return Self.postLoadCountries.first { $0.code == code }
     }
 
     private var laneConnector: some View {
@@ -2560,6 +2998,121 @@ struct ShipperPostLoad: View {
         }
     }
 
+    /// Bespoke mode-aware endpoint preview. It deliberately contains no route
+    /// line: until the load is committed there is no canonical subject/profile/
+    /// graph binding from which an operational route can truthfully exist.
+    @ViewBuilder
+    private var postingMapPreview: some View {
+        let originPoint = LatLongParser.validatedCoordinate(
+            latitude: originLat,
+            longitude: originLng
+        ).map { HereLatLng($0) }
+        let destinationPoint = LatLongParser.validatedCoordinate(
+            latitude: destLat,
+            longitude: destLng
+        ).map { HereLatLng($0) }
+
+        VStack(alignment: .leading, spacing: Space.s2) {
+            HStack(spacing: 6) {
+                Image(systemName: "map.fill")
+                    .font(.system(size: 9, weight: .heavy))
+                    .foregroundStyle(LinearGradient.diagonal)
+                Text("EUSORONE \(transportMode.displayName.uppercased()) MAP")
+                    .font(EType.micro).tracking(0.7)
+                    .foregroundStyle(LinearGradient.diagonal)
+                Spacer(minLength: 0)
+                Text("ENDPOINT PREVIEW")
+                    .font(.system(size: 8, weight: .heavy)).tracking(0.6)
+                    .foregroundStyle(palette.textTertiary)
+            }
+
+            if let center = postingPreviewCenter(
+                origin: originPoint,
+                destination: destinationPoint
+            ) {
+                HereLiveMapView(
+                    center: center,
+                    zoom: originPoint != nil && destinationPoint != nil ? 6 : 10,
+                    route: [],
+                    baseLayers: [
+                        .markers(postingPreviewMarkers(
+                            origin: originPoint,
+                            destination: destinationPoint
+                        ))
+                    ],
+                    addOns: [],
+                    showTicker: false,
+                    activeJob: false,
+                    mapModeContext: .unconfirmed(
+                        EusoTripMapTransportMode(canonicalValue: transportMode.rawValue)
+                    ),
+                    endpointLabelToggle: true
+                )
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+                .overlay(alignment: .bottomLeading) {
+                    Text("Declared endpoints only · exact route resolves after posting")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(palette.bgCard.opacity(0.92))
+                        .overlay(Capsule().strokeBorder(LinearGradient.diagonal.opacity(0.55)))
+                        .clipShape(Capsule())
+                        .padding(10)
+                }
+                .accessibilityLabel(
+                    "\(transportMode.displayName) endpoint preview. Exact canonical route resolves after the load is posted."
+                )
+            } else {
+                EusoEmptyState(
+                    systemImage: "mappin.and.ellipse",
+                    title: "Choose a verified endpoint",
+                    subtitle: "The map will preview declared locations without inventing route geometry."
+                )
+                .frame(maxWidth: .infinity, minHeight: 150)
+                .background(palette.bgCardSoft)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+            }
+        }
+        .padding(Space.s3)
+        .background(palette.bgCard)
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
+                .strokeBorder(palette.borderFaint)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous))
+    }
+
+    private func postingPreviewMarkers(
+        origin: HereLatLng?,
+        destination: HereLatLng?
+    ) -> [HereMarker] {
+        var markers: [HereMarker] = []
+        if let origin {
+            markers.append(.init(at: origin, kind: .pickup, label: "Declared origin"))
+        }
+        if let destination {
+            markers.append(.init(at: destination, kind: .delivery, label: "Declared destination"))
+        }
+        return markers
+    }
+
+    private func postingPreviewCenter(
+        origin: HereLatLng?,
+        destination: HereLatLng?
+    ) -> HereLatLng? {
+        switch (origin, destination) {
+        case let (.some(origin), .some(destination)):
+            return HereLatLng(
+                (origin.lat + destination.lat) / 2,
+                (origin.lng + destination.lng) / 2
+            )
+        case let (.some(origin), .none): return origin
+        case let (.none, .some(destination)): return destination
+        case (.none, .none): return nil
+        }
+    }
+
     private var routeMetaPill: some View {
         // When routing is healthy / pending, the pill is a single-line
         // status. When HERE rejects with a parse error, we expand to
@@ -2611,53 +3164,27 @@ struct ShipperPostLoad: View {
         let oTrim = origin.trimmingCharacters(in: .whitespacesAndNewlines)
         let dTrim = destination.trimmingCharacters(in: .whitespacesAndNewlines)
         if oTrim.isEmpty || dTrim.isEmpty {
-            return "Add origin + destination - distance / ETA estimates auto-fill"
+            return "Add origin + destination · the exact mode-native route is created after posting"
         }
         if isRouting {
-            return "Computing distance + ETA via ESANG…"
-        }
-        // Mode-specific status comes FIRST. `routingError` only ever describes a
-        // HERE *truck* routing outcome, so showing it while Rail/Vessel/Barge is
-        // selected made the banner read "Route unavailable ... switch to
-        // rail/vessel" even after the user had switched — advice the screen
-        // could never satisfy, because this branch was unreachable behind it.
-        if transportMode != .truck, endpointsResolved {
-            switch transportMode {
-            case .rail:
-                return "Endpoints verified - rail geometry requires a connected rail routing provider"
-            case .vessel:
-                return "Ports verified - voyage geometry requires a connected marine routing provider"
-            case .barge:
-                return "Terminals verified - waterway geometry requires a connected barge routing provider"
-            case .truck:
-                break
-            }
+            return "Verifying declared endpoints via ESANG…"
         }
         if let err = routingError {
-            return "Route unavailable: \(err)"
+            return "Endpoint verification needed: \(err)"
         }
-        if let meters = routeDistanceMeters, let secs = routeDurationSeconds {
-            let miles = Double(meters) / 1609.34
-            let hours = Double(secs) / 3600.0
-            let etaStr: String = hours > 48
-                ? String(format: "%.1f days", hours / 24.0)
-                : String(format: "%.1f hr", hours)
-            return String(format: "%.0f mi · %@ · standard US semi · HERE-routed", miles, etaStr)
+        if endpointsResolved {
+            if transportMode == .barge {
+                return "Endpoints verified · Barge route authority is not yet supported; no Vessel substitution will be made"
+            }
+            return "Endpoints verified · exact \(transportMode.displayName) route will be prepared after posting"
         }
-        // Both addresses present and `recomputeETAIfReady` is in flight.
-        return "Estimating distance · ETA · best-route via ESANG"
+        return "Select verified endpoint suggestions to continue"
     }
 
-    /// Fire HERE Routing whenever the lane endpoints OR pickup
-    /// schedule change. Debounced via `lastRoutedKey`. When lat/lng
-    /// haven't been captured yet (user typed an address but never
-    /// tapped a HERE suggestion), forward-geocodes the typed text
-    /// first so the ETA computes regardless of whether the user
-    /// picked from the dropdown. Founder bug 2026-05-07: "ETA
-    /// calculating still doesnt work mate" — typing 'Houston, TX'
-    /// + 'Austin, TX' previously left the delivery tile stuck on
-    /// 'Awaiting addresses · Pick HERE suggestions' because the
-    /// HereAddressField only captures coordinates on tap.
+    /// Verify both declared endpoints without authoring route geometry. When
+    /// coordinates were not captured from a suggestion, the server-backed
+    /// geocoder resolves them; the committed load later becomes the only
+    /// subject accepted by purpose=posting route authority.
     private func recomputeETAIfReady() {
         let oTrim = origin.trimmingCharacters(in: .whitespacesAndNewlines)
         let dTrim = destination.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2669,8 +3196,7 @@ struct ShipperPostLoad: View {
             lastRoutedKey = ""
             return
         }
-        let requestedMode = transportMode
-        let key = "\(requestedMode.rawValue)|\(originLat ?? .nan),\(originLng ?? .nan)|\(destLat ?? .nan),\(destLng ?? .nan)|\(oTrim)|\(dTrim)"
+        let key = "\(transportMode.rawValue)|\(originLat ?? .nan),\(originLng ?? .nan)|\(destLat ?? .nan),\(destLng ?? .nan)|\(oTrim)|\(dTrim)"
         guard key != lastRoutedKey else { return }
         lastRoutedKey = key
         isRouting = true
@@ -2687,91 +3213,30 @@ struct ShipperPostLoad: View {
                     cachedLat: destLat,
                     cachedLng: destLng
                 )
-                // Backfill the @State bindings so the wizard's
-                // submit step has resolved coordinates + state
-                // codes without a second geocode round-trip. The
-                // state codes also feed the ESANG rate compare on
-                // step 3.
-                let stillCurrent = await MainActor.run { () -> Bool in
-                    guard self.lastRoutedKey == key else { return false }
+                await MainActor.run {
+                    guard self.lastRoutedKey == key else { return }
                     if originLat == nil { originLat = originResolved.coord.latitude }
                     if originLng == nil { originLng = originResolved.coord.longitude }
                     if destLat == nil   { destLat   = destResolved.coord.latitude   }
                     if destLng == nil   { destLng   = destResolved.coord.longitude  }
                     self.originStateCode = originResolved.stateCode
                     self.destStateCode   = destResolved.stateCode
-                    self.recomputeRateCompareIfReady()
-                    return true
-                }
-                guard stillCurrent else { return }
-
-                guard requestedMode == .truck else {
-                    await MainActor.run {
-                        guard self.lastRoutedKey == key else { return }
-                        self.routeDistanceMeters = nil
-                        self.routeDurationSeconds = nil
-                        self.routingError = nil
-                        self.isRouting = false
-                        self.recomputeRateCompareIfReady()
-                    }
-                    return
-                }
-                let resp = try await HereRoutingClient.shared.route(
-                    stops: HereStops(origin: originResolved.coord,
-                                     destination: destResolved.coord),
-                    profile: .standardUSSemiLoaded
-                )
-                let totalDuration = resp.routes.first?.sections.reduce(0) { $0 + ($1.summary?.duration ?? 0) } ?? 0
-                let totalLength   = resp.routes.first?.sections.reduce(0) { $0 + ($1.summary?.length ?? 0) }   ?? 0
-                await MainActor.run {
-                    guard self.lastRoutedKey == key else { return }
-                    // Founder report 2026-06-01: every mode rendered
-                    // "0 mi · 0.0 hr" for a Houston Port → LA Port
-                    // lane because HERE truck routing returns an empty
-                    // route (no sections / no summary) for two
-                    // seaport waypoints — the dock-side coords land
-                    // off any truck road. Old code stored 0/0 in
-                    // routeDistanceMeters and the UI happily formatted
-                    // it. Treat a zero result as a routing failure
-                    // and surface a real message so the user knows to
-                    // refine the address (e.g. "Houston, TX" instead
-                    // of "Port of Houston").
-                    if totalLength == 0 || totalDuration == 0 {
-                        self.routeDistanceMeters  = nil
-                        self.routeDurationSeconds = nil
-                        self.routingError = routeUnavailableMessage
-                    } else {
-                        self.routeDurationSeconds = totalDuration
-                        self.routeDistanceMeters  = totalLength
-                        self.routingError = nil
-                    }
+                    self.routeDistanceMeters = nil
+                    self.routeDurationSeconds = nil
+                    self.routingError = nil
                     self.isRouting = false
-                    // Now that we have lane states + distance, fire
-                    // the rate compare if the user has already typed
-                    // a posted rate.
                     self.recomputeRateCompareIfReady()
                 }
             } catch {
                 await MainActor.run {
                     guard self.lastRoutedKey == key else { return }
-                    // `ensureResolved` runs ABOVE the `requestedMode == .truck`
-                    // guard, so a geocode failure landed here for every mode and
-                    // humanRouteMessage(_:) falls through to the truck-routing
-                    // copy ("switch to rail/vessel…") for any unrecognised error.
-                    // That is why switching mode never cleared the banner. Only
-                    // truck mode owns a routing error; for the other modes the
-                    // coordinate-based `endpointsResolved` gate is what decides.
-                    self.routingError = requestedMode == .truck
-                        ? humanRouteMessage(for: error)
-                        : nil
+                    self.routeDistanceMeters = nil
+                    self.routeDurationSeconds = nil
+                    self.routingError = humanEndpointMessage(for: error)
                     self.isRouting = false
                 }
             }
         }
-    }
-
-    private var routeUnavailableMessage: String {
-        "Try a city-level address or switch to rail/vessel if the lane is not truck-routable."
     }
 
     private var endpointsResolved: Bool {
@@ -2784,30 +3249,21 @@ struct ShipperPostLoad: View {
             && !destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasAddresses,
               countrySelectionIsValid,
+              hasPickupDate,
               endpointsResolved,
-              !isRouting else {
+              !isRouting,
+              routingError == nil else {
             return false
         }
-        // `routingError` describes a HERE TRUCK routing outcome only. It used to
-        // sit in the guard above, which made the non-truck early return below
-        // unreachable: a truck-routing failure blocked posting in Rail, Vessel
-        // and Barge too, even though those modes never needed truck geometry.
-        // `endpointsResolved` above is the real gate for them — it is
-        // coordinate-based, so a genuine geocode failure still blocks posting.
-        guard transportMode == .truck else { return true }
-        guard routingError == nil else { return false }
-        return (routeDistanceMeters ?? 0) > 0 && (routeDurationSeconds ?? 0) > 0
+        return true
     }
 
     private var countrySelectionIsValid: Bool {
         let originCode = originCountryCode.uppercased()
         let destinationCode = destinationCountryCode.uppercased()
         guard originCode.count == 2, destinationCode.count == 2 else { return false }
-        if transportMode == .truck || transportMode == .rail {
-            let northAmerica = Set(["US", "CA", "MX"])
-            return northAmerica.contains(originCode) && northAmerica.contains(destinationCode)
-        }
-        return true
+        return countriesAvailableForPosting.contains { $0.code == originCode }
+            && countriesAvailableForPosting.contains { $0.code == destinationCode }
     }
 
     private var portIntelligenceIsRequired: Bool {
@@ -2820,10 +3276,12 @@ struct ShipperPostLoad: View {
 
     private var portIntelligencePhysicalState: String {
         switch cargoType {
-        case .gas:
+        case .gas, .cryogenic:
             return "gas"
-        case .liquid, .petroleum, .chemicals:
+        case .liquid, .petroleum, .chemicals, .foodGrade, .water:
             return "liquid"
+        case .grain, .dryBulk:
+            return "solid_bulk"
         default:
             return "solid"
         }
@@ -2955,56 +3413,109 @@ struct ShipperPostLoad: View {
     }
 
     private func validCoordinate(lat: Double?, lng: Double?) -> Bool {
-        guard let lat, let lng,
-              (-90.0...90.0).contains(lat),
-              (-180.0...180.0).contains(lng) else { return false }
-        return !(lat == 0 && lng == 0)
+        LatLongParser.validatedCoordinate(latitude: lat, longitude: lng) != nil
     }
 
-    private func humanRouteMessage(for error: Error) -> String {
+    private func humanEndpointMessage(for error: Error) -> String {
         let raw = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         let lower = raw.lowercased()
-        if lower.contains("no truck route") || lower.contains("route between") || lower.contains("routing") {
-            return routeUnavailableMessage
-        }
         if lower.contains("malformed") || lower.contains("parsing") || lower.contains("invalid") {
-            return "The route provider could not read one of these locations. Pick a city-level suggestion and retry."
+            return "The location service could not verify one of these endpoints. Pick a complete suggestion and retry."
         }
         if lower.contains("offline") || lower.contains("network") || lower.contains("timed") {
-            return "Route estimate is temporarily unavailable. Check the connection and retry."
+            return "Endpoint verification is temporarily unavailable. Check the connection and retry."
         }
-        return routeUnavailableMessage
+        return "One of these endpoints could not be verified. Pick a complete location suggestion and retry."
     }
 
     // MARK: - ESANG rate vs market meter (rates.compareLaneRate)
 
-    /// The canonical wire-side rate unit for the current mode +
-    /// equipment selection. Mirrors the value `submit()` persists on
-    /// the load (`shippers.create.rateUnit`) so the rate-vs-market
-    /// query and the posted load agree on the unit — never hard-code
-    /// nil here, or the server has to GUESS the unit (which the
-    /// zero-fabrication envelope forbids).
-    private var rateUnitWire: String {
+    private struct RateUnitOption: Identifiable {
+        let id: String
+        let label: String
+        let shortLabel: String
+    }
+
+    /// Exact server wire values supported for the selected mode. The legacy
+    /// `usd_` token names the schema unit family; `currencyCode` carries the
+    /// actual negotiated ISO currency independently.
+    private var rateUnitOptions: [RateUnitOption] {
+        let options: [(String, String, String)]
         switch transportMode {
-        // 2026-06-13 — the truck rate field is a FLAT LINEHAUL TOTAL
-        // (not a per-mile figure), so wire it as 'flat' and let the
-        // server divide by distance exactly ONCE into the canonical
-        // $/mi benchmark. Sending 'usd_per_mile' made the server treat
-        // the total as already-per-mile (no division), then the client
-        // re-divided yourRPM again → the iOS↔web parity divergence.
-        // (Restore a per-mile wire only if a dedicated per-mile field
-        // is ever added.)
-        case .truck:  return "flat"
-        case .rail:   return "usd_per_ton_mile"
+        case .truck:
+            options = [
+                ("usd_per_mile", "Per mile", "PER MILE"),
+                ("usd_per_ton_mile", "Per ton-mile", "PER TON-MILE"),
+                ("usd_per_metric_ton", "Per metric tonne", "PER MT"),
+                ("usd_per_short_ton", "Per short ton", "PER SHORT TON"),
+                ("usd_per_bbl", "Per barrel", "PER BBL"),
+                ("usd_per_hour", "Per hour", "PER HOUR"),
+                ("flat", "Flat amount", "FLAT"),
+                ("usd_total", "Total amount", "TOTAL"),
+            ]
+        case .rail:
+            options = [
+                ("usd_per_car_mile", "Per car-mile", "PER CAR-MILE"),
+                ("usd_per_ton_mile", "Per ton-mile", "PER TON-MILE"),
+                ("usd_per_metric_ton", "Per metric tonne", "PER MT"),
+                ("usd_per_short_ton", "Per short ton", "PER SHORT TON"),
+                ("usd_per_feu", "Per FEU", "PER FEU"),
+                ("usd_per_teu", "Per TEU", "PER TEU"),
+                ("flat", "Flat amount", "FLAT"),
+                ("usd_total", "Total amount", "TOTAL"),
+            ]
         case .vessel:
-            switch equipmentType {
-            case .vesselTanker:    return "worldscale"
-            case .vesselContainer: return "usd_per_feu"
-            case .vesselBulk:      return "usd_per_metric_ton"
-            default:               return "flat"
-            }
-        case .barge:  return "usd_per_ton_mile"
+            options = [
+                ("worldscale", "Worldscale", "WORLDSCALE"),
+                ("usd_per_metric_ton", "Per metric tonne", "PER MT"),
+                ("usd_per_short_ton", "Per short ton", "PER SHORT TON"),
+                ("usd_per_feu", "Per FEU", "PER FEU"),
+                ("usd_per_teu", "Per TEU", "PER TEU"),
+                ("usd_per_bbl", "Per barrel", "PER BBL"),
+                ("usd_per_hour", "Per hour", "PER HOUR"),
+                ("flat", "Flat amount", "FLAT"),
+                ("usd_total", "Total amount", "TOTAL"),
+            ]
+        case .barge:
+            options = [
+                ("usd_per_ton_mile", "Per ton-mile", "PER TON-MILE"),
+                ("usd_per_metric_ton", "Per metric tonne", "PER MT"),
+                ("usd_per_short_ton", "Per short ton", "PER SHORT TON"),
+                ("usd_per_bbl", "Per barrel", "PER BBL"),
+                ("usd_per_hour", "Per hour", "PER HOUR"),
+                ("flat", "Flat amount", "FLAT"),
+                ("usd_total", "Total amount", "TOTAL"),
+            ]
         }
+        return options.map {
+            RateUnitOption(id: $0.0, label: $0.1, shortLabel: $0.2)
+        }
+    }
+
+    private var selectedRateUnitLabel: String? {
+        rateUnitOptions.first(where: { $0.id == selectedRateUnit })?.label
+    }
+
+    private var hasValidCommercialBasis: Bool {
+        let currency = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return currency.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil
+            && rateUnitOptions.contains(where: { $0.id == selectedRateUnit })
+    }
+
+    private func reconcileCommercialBasis() {
+        guard !selectedRateUnit.isEmpty,
+              !rateUnitOptions.contains(where: { $0.id == selectedRateUnit }) else {
+            return
+        }
+        selectedRateUnit = ""
+        rateComparison = nil
+        lastRateCompareKey = ""
+    }
+
+    /// The canonical wire-side rate unit explicitly selected by the shipper.
+    /// The rate query and posted load read this same value.
+    private var rateUnitWire: String {
+        selectedRateUnit
     }
 
     private var rateCompareRequiresDistance: Bool {
@@ -3020,16 +3531,7 @@ struct ShipperPostLoad: View {
     /// tanker), not a dollar amount. The value the user types is a WS%
     /// and CANNOT be benchmarked without a per-load Worldscale-100 flat.
     private var rateIsWorldscalePct: Bool {
-        transportMode == .vessel && equipmentType == .vesselTanker
-    }
-
-    /// Origin-leg country code ('US' | 'MX' | 'CA') the server uses to
-    /// scope the benchmark cohort + currency. Resolved from the same
-    /// state→country rule the server applies to mint loads.originCountry.
-    private var laneCountryWire: String {
-        LoadAnimationContext.countryCode(
-            forState: originStateForRateCompare
-        ).uppercased()
+        selectedRateUnit == "worldscale"
     }
 
     private var originStateForRateCompare: String {
@@ -3047,8 +3549,12 @@ struct ShipperPostLoad: View {
     private func recomputeRateCompareIfReady() {
         let oState = originStateForRateCompare
         let dState = destStateForRateCompare
+        let normalizedCurrency = currencyCode
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
         guard !oState.isEmpty,
               !dState.isEmpty,
+              hasValidCommercialBasis,
               let rate = parseDouble(rateText), rate > 0 else {
             rateCompareTask?.cancel()
             rateCompareTask = nil
@@ -3078,8 +3584,9 @@ struct ShipperPostLoad: View {
         let unitWire   = rateUnitWire
         let wsPct      = rateIsWorldscalePct ? rate : nil
         let wsFlatRef  = rateIsWorldscalePct ? parseDouble(worldscaleFlatText) : nil
-        let countryW   = laneCountryWire
-        let key = "\(oState)|\(dState)|\(Int(miles))|\(Int(rate))|\(cargoType.rawValue)|\(unitWire)|\(equipmentType.rawValue)|\(countryW)|\(wsFlatRef.map { Int($0) } ?? -1)"
+        let originCountry = originCountryCode.uppercased()
+        let destinationCountry = destinationCountryCode.uppercased()
+        let key = "\(oState)|\(dState)|\(Int(miles))|\(rate)|\(cargoType.rawValue)|\(unitWire)|\(equipmentType.rawValue)|\(originCountry)|\(destinationCountry)|\(normalizedCurrency)|\(wsFlatRef ?? -1)"
         guard key != lastRateCompareKey else { return }
         rateCompareTask?.cancel()
         lastRateCompareKey = key
@@ -3098,7 +3605,8 @@ struct ShipperPostLoad: View {
                 // when platform data is thin.
                 // 2026-06-13 — STOP hard-coding rateUnit:nil. Pass the
                 // real wire unit + (for WS% tankers) the Worldscale pct
-                // and per-load WS-100 flat + equipmentType + country so
+                // and per-load WS-100 flat + equipmentType, countries, and
+                // negotiated currency so
                 // the server can normalize into the canonical envelope
                 // instead of guessing the unit.
                 let r = try await EusoTripAPI.shared.rates.compareLaneRate(
@@ -3114,7 +3622,9 @@ struct ShipperPostLoad: View {
                     worldscalePct: wsPct,
                     worldscaleFlatRef: wsFlatRef,
                     equipmentType: equipmentType.rawValue,
-                    country: countryW
+                    originCountry: originCountry,
+                    destinationCountry: destinationCountry,
+                    currency: normalizedCurrency
                 )
                 await MainActor.run {
                     guard self.lastRateCompareKey == key, !Task.isCancelled else { return }
@@ -3280,15 +3790,24 @@ struct ShipperPostLoad: View {
     /// mode) tuple selects. Mirrors `searchERG()`.
     private func searchCommodity() {
         let q = commoditySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        commoditySearchTask?.cancel()
         guard q.count >= 2 else {
             commoditySearchHits = []
+            commodityLookupError = nil
+            commodityLookupUnavailableReason = nil
+            isSearchingCommodity = false
+            commoditySearchTask = nil
+            commodityResponseContractVerified = false
             return
         }
         let proc = activeCommodityProc
         isSearchingCommodity = true
         commodityLookupError = nil
-        Task {
+        commodityLookupUnavailableReason = nil
+        commoditySearchTask = Task {
             do {
+                try await Task.sleep(nanoseconds: 250_000_000)
+                try Task.checkCancellation()
                 let api = EusoTripAPI.shared.commodity
                 let resp: CommodityLookupAPI.SearchResponse
                 switch proc {
@@ -3298,15 +3817,30 @@ struct ShipperPostLoad: View {
                 case .containerType: resp = try await api.searchContainerType(query: q, limit: 12)
                 case .stcc:          resp = try await api.searchStcc(query: q, limit: 12)
                 }
+                try Task.checkCancellation()
                 await MainActor.run {
+                    guard self.commoditySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q else {
+                        return
+                    }
                     self.commoditySearchHits = resp.results
+                    self.commodityLookupUnavailableReason = resp.unavailableReason
+                    self.commodityResponseContractVerified = resp.contractVerified
                     self.isSearchingCommodity = false
+                    self.commoditySearchTask = nil
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 await MainActor.run {
+                    guard self.commoditySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q else {
+                        return
+                    }
                     self.commoditySearchHits = []
                     self.isSearchingCommodity = false
+                    self.commodityLookupUnavailableReason = nil
+                    self.commodityResponseContractVerified = false
                     self.commodityLookupError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    self.commoditySearchTask = nil
                 }
             }
         }
@@ -3318,23 +3852,95 @@ struct ShipperPostLoad: View {
     /// user hasn't already typed one (never overwrite explicit entry),
     /// mirroring the ERG auto-fill rule.
     private func applyCommodityHit(_ hit: CommodityLookupAPI.CommodityHit) {
+        guard isCommodityHitSelectable(hit) else {
+            commodityLookupError = nil
+            commodityLookupUnavailableReason = commodityHitSelectionBlockReason(hit)
+            return
+        }
         commodityMatch = hit
         commodityLookupError = nil
+        commodityLookupUnavailableReason = nil
         properShippingName = hit.name
         if hit.preCool == true { preCoolRequired = true }
-        if let lo = hit.tempLowF, reeferTempLowText.isEmpty {
-            reeferTempLowText = formatTemp(lo)
-        }
-        if let hi = hit.tempHighF, reeferTempHighText.isEmpty {
-            reeferTempHighText = formatTemp(hi)
-        }
+        applyCommodityTemperatureSuggestion(from: hit)
         showCommoditySearchSheet = false
     }
 
-    /// Format a °F temperature for the reefer text fields — drops a
-    /// trailing ".0" so a whole number reads "40", not "40.0".
-    private func formatTemp(_ v: Double) -> String {
-        v == v.rounded() ? String(Int(v)) : String(v)
+    private func isCommodityHitSelectable(_ hit: CommodityLookupAPI.CommodityHit) -> Bool {
+        commodityResponseContractVerified && hit.isSelectable
+    }
+
+    private func commodityHitSelectionBlockReason(_ hit: CommodityLookupAPI.CommodityHit) -> String {
+        guard commodityResponseContractVerified else {
+            return commodityLookupUnavailableReason
+                ?? "The product evidence service contract is not verified."
+        }
+        return hit.selectionBlockReason
+    }
+
+    private func applyCommodityTemperatureSuggestion(
+        from hit: CommodityLookupAPI.CommodityHit? = nil
+    ) {
+        guard reeferTemperatureUnit == "F" || reeferTemperatureUnit == "C",
+              let source = hit ?? commodityMatch else { return }
+        if let lowF = source.tempLowF,
+           reeferTempLowText.isEmpty,
+           let value = displayTemperature(fromFahrenheit: lowF) {
+            reeferTempLowText = formatTemperature(value)
+        }
+        if let highF = source.tempHighF,
+           reeferTempHighText.isEmpty,
+           let value = displayTemperature(fromFahrenheit: highF) {
+            reeferTempHighText = formatTemperature(value)
+        }
+    }
+
+    private func reconcileReeferTemperatureUnit(from oldValue: String, to newValue: String) {
+        guard newValue == "F" || newValue == "C" else { return }
+        guard oldValue == "F" || oldValue == "C" else {
+            applyCommodityTemperatureSuggestion()
+            return
+        }
+        guard oldValue != newValue else { return }
+        reeferTempLowText = convertedTemperatureText(
+            reeferTempLowText,
+            from: oldValue,
+            to: newValue
+        )
+        reeferTempHighText = convertedTemperatureText(
+            reeferTempHighText,
+            from: oldValue,
+            to: newValue
+        )
+    }
+
+    private func convertedTemperatureText(_ raw: String, from: String, to: String) -> String {
+        guard let value = parseDouble(raw), from != to else { return raw }
+        let converted = from == "F"
+            ? (value - 32) * 5 / 9
+            : value * 9 / 5 + 32
+        return formatTemperature(converted)
+    }
+
+    private func displayTemperature(fromFahrenheit value: Double) -> Double? {
+        switch reeferTemperatureUnit {
+        case "F": return value
+        case "C": return (value - 32) * 5 / 9
+        default: return nil
+        }
+    }
+
+    private func fahrenheitTemperature(from value: Double) -> Double? {
+        switch reeferTemperatureUnit {
+        case "F": return value
+        case "C": return value * 9 / 5 + 32
+        default: return nil
+        }
+    }
+
+    private func formatTemperature(_ value: Double) -> String {
+        let rounded = (value * 10).rounded() / 10
+        return rounded == rounded.rounded() ? String(Int(rounded)) : String(rounded)
     }
 
     /// Resolved geocode hit — coordinate + state code. Used by both
@@ -3355,24 +3961,49 @@ struct ShipperPostLoad: View {
         cachedLat: Double?,
         cachedLng: Double?
     ) async throws -> ResolvedAddress {
-        if let lat = cachedLat, let lng = cachedLng {
+        if let coord = LatLongParser.validatedCoordinate(
+            latitude: cachedLat,
+            longitude: cachedLng
+        ) {
             // Reverse-geocode for the state code — the lat/lng might
             // have been pasted directly, so we still need a state
             // resolution for the rate compare. Best-effort; falls
             // back to nil stateCode which compareLaneRate accepts.
-            let coord = CLLocationCoordinate2D(latitude: lat, longitude: lng)
             let state = try? await HereGeocodingClient.shared
                 .reverseGeocode(at: coord, limit: 1)
                 .first?
                 .address.stateCode
             return ResolvedAddress(coord: coord, stateCode: state ?? nil)
         }
+        if cachedLat != nil || cachedLng != nil {
+            throw HereMapsError.providerError("The saved location is not a complete, valid coordinate pair.")
+        }
+        if let parsed = LatLongParser.parseDetailed(text) {
+            let state = try? await HereGeocodingClient.shared
+                .reverseGeocode(at: parsed.coordinate, limit: 1)
+                .first?
+                .address.stateCode
+            return ResolvedAddress(coord: parsed.coordinate, stateCode: state ?? nil)
+        }
+        if LatLongParser.hasCoordinateIntent(text) {
+            throw HereMapsError.providerError("The coordinate is incomplete or outside the valid latitude/longitude range.")
+        }
         let hits = try await HereGeocodingClient.shared.geocode(query: text, limit: 1)
-        guard let first = hits.first, let pos = first.position else {
+        guard let first = hits.first(where: { hit in
+            guard let pos = hit.position else { return false }
+            return LatLongParser.validatedCoordinate(
+                latitude: pos.lat,
+                longitude: pos.lng
+            ) != nil
+        }), let pos = first.position,
+              let coord = LatLongParser.validatedCoordinate(
+                  latitude: pos.lat,
+                  longitude: pos.lng
+              ) else {
             throw HereMapsError.providerError("No geocode result for '\(text)'")
         }
         return ResolvedAddress(
-            coord: CLLocationCoordinate2D(latitude: pos.lat, longitude: pos.lng),
+            coord: coord,
             stateCode: first.address.stateCode
         )
     }
@@ -3382,11 +4013,15 @@ struct ShipperPostLoad: View {
             Text("SCHEDULE")
                 .font(EType.micro).tracking(0.6)
                 .foregroundStyle(palette.textTertiary)
-            HStack(spacing: Space.s2) {
+            HStack(alignment: .top, spacing: Space.s2) {
                 pickupTile
                 deliveryTile
             }
         }
+    }
+
+    private var openSchedulingDetail: String {
+        "\(transportMode.displayName) counterparties may propose a window"
     }
 
     private var pickupTile: some View {
@@ -3394,7 +4029,7 @@ struct ShipperPostLoad: View {
             HStack(spacing: 6) {
                 // Mode-correct origin term — truck "PICKUP WINDOW", vessel-tanker
                 // "LOAD LAYCAN", vessel-container "ERD", rail "WANT DATE" (TransportLexicon).
-                Text(TransportLexicon.short(.originWindow, mode: transportMode, equipmentRaw: equipmentType.rawValue).uppercased())
+                Text(TransportLexicon.short(.originWindow, mode: transportMode, equipmentRaw: equipmentType.wireValue))
                     .font(EType.micro).tracking(0.6)
                     .foregroundStyle(palette.textTertiary)
                     .lineLimit(1).minimumScaleFactor(0.7)
@@ -3428,17 +4063,17 @@ struct ShipperPostLoad: View {
                     .tint(LinearGradient.diagonal)
                     .disabled(isSubmitting)
             } else {
-                Text("Catalyst proposes")
+                Text("Open scheduling")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(palette.textPrimary)
-                Text("Leave blank or schedule")
+                Text(openSchedulingDetail)
                     .font(EType.caption).monospacedDigit()
                     .foregroundStyle(palette.textSecondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
         }
         .padding(Space.s3)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 128, alignment: .topLeading)
         .background(palette.bgCard)
         .overlay(RoundedRectangle(cornerRadius: Radius.lg)
                     .strokeBorder(palette.borderFaint))
@@ -3449,17 +4084,16 @@ struct ShipperPostLoad: View {
         VStack(alignment: .leading, spacing: 6) {
             // Mode-correct destination term — truck "DELIVERY WINDOW", vessel
             // "DISCHARGE LAYCAN", rail "DELIVERY SPOT" (TransportLexicon).
-            Text(TransportLexicon.short(.destinationWindow, mode: transportMode, equipmentRaw: equipmentType.rawValue).uppercased())
+            Text(TransportLexicon.short(.destinationWindow, mode: transportMode, equipmentRaw: equipmentType.wireValue))
                 .font(EType.micro).tracking(0.6)
                 .foregroundStyle(palette.textTertiary)
                 .lineLimit(1).minimumScaleFactor(0.7)
-            // Real ETA when both pickup is set + HERE returned a
-            // duration. Falls back to honest copy otherwise.
+            // ETA appears only if a server-owned route duration exists.
             if let eta = computedDeliveryETA {
                 Text(deliveryETAFormatter.string(from: eta))
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(LinearGradient.diagonal)
-                Text("ESANG-routed · pickup + lane")
+                Text("Canonical route · pickup + lane")
                     .font(EType.caption).monospacedDigit()
                     .foregroundStyle(palette.textSecondary)
                     .lineLimit(1)
@@ -3467,30 +4101,32 @@ struct ShipperPostLoad: View {
                 Text("Computing…")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(palette.textPrimary)
-                Text("ESANG-routed")
+                Text("Verifying endpoints")
                     .font(EType.caption).monospacedDigit()
                     .foregroundStyle(palette.textSecondary)
                     .lineLimit(1)
             } else if hasPickupDate {
-                Text("Add addresses")
+                Text(endpointsResolved ? "Route pending" : "Add addresses")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(palette.textPrimary)
-                Text("Type or pick a suggestion")
+                Text(endpointsResolved
+                     ? "Exact ETA resolves after posting"
+                     : "Type or pick a suggestion")
                     .font(EType.caption).monospacedDigit()
                     .foregroundStyle(palette.textSecondary)
                     .lineLimit(1)
             } else {
-                Text("Catalyst proposes")
+                Text("ETA pending")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(palette.textPrimary)
-                Text("Set after pickup is scheduled")
+                Text("Pickup window and exact route required")
                     .font(EType.caption).monospacedDigit()
                     .foregroundStyle(palette.textSecondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
         }
         .padding(Space.s3)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 128, alignment: .topLeading)
         .background(palette.bgCard)
         .overlay(RoundedRectangle(cornerRadius: Radius.lg)
                     .strokeBorder(palette.borderFaint))
@@ -3499,13 +4135,16 @@ struct ShipperPostLoad: View {
 
     // MARK: - Step 2: EQUIPMENT
 
-    @ViewBuilder
-    private var equipmentStepBody: some View {
-        VStack(alignment: .leading, spacing: Space.s5) {
-            cargoTypePicker
-            equipmentTypePicker
-            weightField
-            equipmentPreviewSection
+    /// Keep the wizard boundary type-erased. Build 850 exhausted the main-thread
+    /// stack while Swift instantiated the deeply nested opaque type produced by
+    /// this step and `equipmentSubform` on a physical device.
+    private var equipmentStepBody: AnyView {
+        AnyView(VStack(alignment: .leading, spacing: Space.s5) {
+            AnyView(cargoTypePicker)
+            AnyView(equipmentTypePicker)
+            AnyView(industryWorkflowCard)
+            AnyView(weightField)
+            AnyView(equipmentPreviewSection)
             equipmentSubform
             // 2026-05-17 — Pre-submit hazmat compliance gates.
             // Mirrors the server-side checks in loads.create
@@ -3513,15 +4152,571 @@ struct ShipperPostLoad: View {
             // 49 CFR 173 / 177.848) so the user sees the violation
             // BEFORE the wizard fires the mutation. Hidden when
             // hazmatClass is empty.
-            hazmatComplianceCard
+            AnyView(hazmatComplianceCard)
             // 2026-05-17 — State-overweight pre-flight. Server-side
             // loads.create enforces STATE_WEIGHT_LIMITS (federal 80k
             // baseline, MI=164k, MT=131.06k, ND=105.5k, SD/NV=129k).
             // Catching it client-side gives the user the same
             // amber-pill remediation pattern as the hazmat card
             // (suggest permit type or splitting into multiple loads).
-            overweightComplianceCard
+            AnyView(overweightComplianceCard)
+        })
+    }
+
+    private var modeIndustrySectors: [IndustryCatalogSector] {
+        industryCatalog.filter { sector in
+            sector.ruleSet.applicableModes
+                .map { $0.lowercased() }
+                .contains(transportMode.rawValue)
         }
+    }
+
+    private var selectedIndustrySector: IndustryCatalogSector? {
+        modeIndustrySectors.first { $0.sectorId == selectedIndustrySectorId }
+    }
+
+    private var selectedIndustryWorkflow: IndustryCatalogWorkflow? {
+        selectedIndustrySector?.ruleSet.workflowOptions.first {
+            $0.workflowId == selectedIndustryWorkflowId
+        }
+    }
+
+    private var selectedIndustryFactRequirements: [IndustryCatalogFactRequirement] {
+        selectedIndustryWorkflow?.operationalFactRequirements ?? []
+    }
+
+    @ViewBuilder
+    private var industryWorkflowCard: some View {
+        VStack(alignment: .leading, spacing: Space.s3) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.3.layers.3d")
+                    .font(.system(size: 10, weight: .heavy))
+                    .foregroundStyle(LinearGradient.diagonal)
+                Text("INDUSTRY WORKFLOW")
+                    .font(EType.micro).tracking(0.6)
+                    .foregroundStyle(palette.textTertiary)
+                Spacer(minLength: 0)
+                if isLoadingIndustryCatalog || isAssessingIndustry {
+                    ProgressView().controlSize(.small)
+                } else if industryAssessmentStatus == "ready" {
+                    Label("ASSESSED", systemImage: "checkmark.seal.fill")
+                        .font(EType.micro)
+                        .foregroundStyle(Brand.success)
+                }
+            }
+
+            if let error = industryAssessmentError, !error.isEmpty {
+                Text(error)
+                    .font(EType.caption)
+                    .foregroundStyle(Brand.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if modeIndustrySectors.isEmpty, !isLoadingIndustryCatalog {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No active \(transportMode.displayName.lowercased()) industry catalog is available.")
+                        .font(EType.caption)
+                        .foregroundStyle(Brand.warning)
+                    Button("Retry catalog") {
+                        Task { await loadIndustryCatalogIfNeeded(force: true) }
+                    }
+                    .font(EType.caption)
+                    .buttonStyle(.bordered)
+                }
+            } else {
+                Picker("Sector", selection: $selectedIndustrySectorId) {
+                    Text("Choose operating sector").tag("")
+                    ForEach(modeIndustrySectors) { sector in
+                        Text(sector.displayName).tag(sector.sectorId)
+                    }
+                }
+                .pickerStyle(.menu)
+                .tint(palette.textPrimary)
+                .onChange(of: selectedIndustrySectorId) { _, _ in
+                    selectedIndustryWorkflowId = ""
+                    clearIndustryFacts()
+                }
+
+                if let sector = selectedIndustrySector {
+                    Text(sector.summary)
+                        .font(EType.caption)
+                        .foregroundStyle(palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Picker("Workflow", selection: $selectedIndustryWorkflowId) {
+                        Text("Choose freight workflow").tag("")
+                        ForEach(sector.ruleSet.workflowOptions) { workflow in
+                            Text(workflow.label).tag(workflow.workflowId)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(palette.textPrimary)
+                    .onChange(of: selectedIndustryWorkflowId) { _, _ in
+                        clearIndustryFacts()
+                    }
+                }
+
+                if let workflow = selectedIndustryWorkflow {
+                    Text(workflow.appliesWhen)
+                        .font(EType.caption)
+                        .foregroundStyle(palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    ForEach(selectedIndustryFactRequirements) { requirement in
+                        industryFactField(requirement)
+                    }
+                }
+            }
+
+            if industryAssessmentStatus == "requires_review" {
+                Toggle("I reviewed the stated coverage and evidence gaps", isOn: $industryReviewAcknowledged)
+                    .font(EType.caption)
+                    .tint(Brand.success)
+            }
+
+            if !industryAssessmentWarnings.isEmpty {
+                ForEach(industryAssessmentWarnings, id: \.self) { warning in
+                    Label(warning, systemImage: "exclamationmark.triangle")
+                        .font(EType.caption)
+                        .foregroundStyle(Brand.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Text("This selection binds the exact product, cargo facts, countries, mode, and equipment to the load. Changing any of them requires a fresh assessment.")
+                .font(EType.caption)
+                .foregroundStyle(palette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Space.s4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.bgCard)
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
+                .strokeBorder(
+                    selectedIndustryWorkflow == nil
+                        ? AnyShapeStyle(palette.borderFaint)
+                        : AnyShapeStyle(LinearGradient.diagonal)
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func industryFactField(_ requirement: IndustryCatalogFactRequirement) -> some View {
+        switch requirement.valueType {
+        case "boolean":
+            VStack(alignment: .leading, spacing: 6) {
+                Text(requirement.label.uppercased())
+                    .font(EType.micro)
+                    .foregroundStyle(palette.textTertiary)
+                HStack(spacing: 8) {
+                    industryBooleanButton(requirement, value: true, label: "Yes")
+                    industryBooleanButton(requirement, value: false, label: "No")
+                }
+            }
+        case "number":
+            VStack(alignment: .leading, spacing: 5) {
+                Text(requirement.label.uppercased())
+                    .font(EType.micro)
+                    .foregroundStyle(palette.textTertiary)
+                TextField(
+                    "Enter value",
+                    text: Binding(
+                        get: { industryNumberFacts[requirement.key] ?? "" },
+                        set: { industryNumberFacts[requirement.key] = $0 }
+                    )
+                )
+                .keyboardType(.decimalPad)
+                .textFieldStyle(.plain)
+                .padding(Space.s3)
+                .background(palette.bgCardSoft)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+            }
+        default:
+            VStack(alignment: .leading, spacing: 5) {
+                Text(requirement.label.uppercased())
+                    .font(EType.micro)
+                    .foregroundStyle(palette.textTertiary)
+                TextField(
+                    requirement.valueType == "string_array" ? "Comma-separated values" : "Enter value",
+                    text: Binding(
+                        get: { industryTextFacts[requirement.key] ?? "" },
+                        set: { industryTextFacts[requirement.key] = $0 }
+                    )
+                )
+                .textFieldStyle(.plain)
+                .padding(Space.s3)
+                .background(palette.bgCardSoft)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+            }
+        }
+    }
+
+    private func industryBooleanButton(
+        _ requirement: IndustryCatalogFactRequirement,
+        value: Bool,
+        label: String
+    ) -> some View {
+        let selected = determinedIndustryBooleanFacts.contains(requirement.key)
+            && industryBooleanFacts[requirement.key] == value
+        return Button {
+            industryBooleanFacts[requirement.key] = value
+            determinedIndustryBooleanFacts.insert(requirement.key)
+        } label: {
+            Text(label)
+                .font(EType.caption)
+                .foregroundStyle(selected ? .white : palette.textPrimary)
+                .frame(maxWidth: .infinity, minHeight: 38)
+                .background(selected ? AnyShapeStyle(LinearGradient.diagonal) : AnyShapeStyle(palette.bgCardSoft))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(requirement.label), \(label)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private struct IndustryAssessmentInput: Encodable {
+        let clientRequestId: String
+        let sectorId: String
+        let ruleSetId: Int
+        let workflowId: String
+        let transportMode: String
+        let originCountryCode: String
+        let destinationCountryCode: String
+        let productName: String?
+        let cargoType: String
+        let dangerousGoodsStatus: String
+        let classificationSource: String?
+        let classificationEvidenceRef: String?
+        let unNumber: String?
+        let properShippingName: String?
+        let hazmatClass: String?
+        let packingGroupStatus: String?
+        let packingGroup: String?
+        let technicalName: String?
+        let emergencyPhone: String?
+        let subsidiaryHazards: [String]?
+        let packagingType: String?
+        let equipmentType: String?
+        let quantity: Double?
+        let quantityUnit: String?
+        let temperatureMin: Double?
+        let temperatureMax: Double?
+        let temperatureUnit: String?
+        let operationalFacts: [String: IndustryOperationalFact]?
+    }
+
+    private struct IndustryAssessmentOutput: Decodable {
+        struct Result: Decodable {
+            let requiredInputs: [String]
+            let blockingReasons: [String]
+            let warnings: [String]
+        }
+
+        let assessmentId: String
+        let status: String
+        let result: Result
+    }
+
+    private var resolvedIndustryFacts: [String: IndustryOperationalFact] {
+        var facts: [String: IndustryOperationalFact] = [:]
+        for requirement in selectedIndustryFactRequirements {
+            switch requirement.valueType {
+            case "boolean":
+                guard determinedIndustryBooleanFacts.contains(requirement.key),
+                      let value = industryBooleanFacts[requirement.key] else { continue }
+                facts[requirement.key] = .flag(value)
+            case "number":
+                guard let value = parseDouble(industryNumberFacts[requirement.key] ?? ""),
+                      value.isFinite else { continue }
+                facts[requirement.key] = .number(value)
+            case "string_array":
+                let values = (industryTextFacts[requirement.key] ?? "")
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if !values.isEmpty { facts[requirement.key] = .texts(values) }
+            default:
+                let value = (industryTextFacts[requirement.key] ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { facts[requirement.key] = .text(value) }
+            }
+        }
+        return facts
+    }
+
+    private var industryFactsReady: Bool {
+        let facts = resolvedIndustryFacts
+        return selectedIndustryFactRequirements.allSatisfy { facts[$0.key] != nil }
+    }
+
+    private var industryAuthorityDigest: String {
+        var values = [
+            selectedIndustrySectorId,
+            selectedIndustryWorkflowId,
+            transportMode.rawValue,
+            originCountryCode.uppercased(),
+            destinationCountryCode.uppercased(),
+            properShippingName.trimmingCharacters(in: .whitespacesAndNewlines),
+            cargoType.rawValue,
+            cargoAttestation.wireStatus,
+            cargoAttestation.wireSource ?? "",
+            cargoAttestation.wireEvidenceRef ?? "",
+            unNumber,
+            properShippingName,
+            hazmatClass,
+            packingGroup,
+            equipmentType.rawValue,
+            weightText,
+            weightUnit.rawValue,
+            reeferTempLowText,
+            reeferTempHighText,
+            reeferTemperatureUnit,
+            hasPickupDate ? isoDate(pickupDate) : "",
+        ]
+        values.append(contentsOf: industryTextFacts.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" })
+        values.append(contentsOf: industryNumberFacts.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" })
+        values.append(contentsOf: determinedIndustryBooleanFacts.sorted().map {
+            "\($0)=\(industryBooleanFacts[$0].map { String($0) } ?? "")"
+        })
+        return values.joined(separator: "\u{1F}")
+    }
+
+    @MainActor
+    private func loadIndustryCatalogIfNeeded(force: Bool = false) async {
+        guard force || industryCatalog.isEmpty else { return }
+        guard !isLoadingIndustryCatalog else { return }
+        isLoadingIndustryCatalog = true
+        if force { industryAssessmentError = nil }
+        do {
+            let rows: [IndustryCatalogSector] = try await EusoTripAPI.shared.queryNoInput(
+                "industryVerticals.catalog"
+            )
+            industryCatalog = rows
+            reconcileIndustrySelection()
+        } catch {
+            industryAssessmentError = (error as? EusoTripAPIError)?.errorDescription
+                ?? error.localizedDescription
+        }
+        isLoadingIndustryCatalog = false
+    }
+
+    private func reconcileIndustrySelection() {
+        guard !selectedIndustrySectorId.isEmpty else { return }
+        guard modeIndustrySectors.contains(where: { $0.sectorId == selectedIndustrySectorId }) else {
+            selectedIndustrySectorId = ""
+            selectedIndustryWorkflowId = ""
+            clearIndustryFacts()
+            return
+        }
+        if let sector = selectedIndustrySector,
+           !sector.ruleSet.workflowOptions.contains(where: { $0.workflowId == selectedIndustryWorkflowId }) {
+            selectedIndustryWorkflowId = ""
+            clearIndustryFacts()
+        }
+    }
+
+    private func clearIndustryFacts() {
+        industryTextFacts = [:]
+        industryNumberFacts = [:]
+        industryBooleanFacts = [:]
+        determinedIndustryBooleanFacts = []
+        invalidateCommitAuthority()
+    }
+
+    private func invalidateCommitAuthority() {
+        industryAssessmentId = nil
+        industryAssessmentStatus = nil
+        industryAssessmentWarnings = []
+        industryAssessmentError = nil
+        industryReviewAcknowledged = false
+        industryAssessmentRequestId = UUID()
+        submittedIndustryFacts = [:]
+        jurisdictionPolicy = nil
+        jurisdictionPolicyError = nil
+    }
+
+    private var industryAssessmentReady: Bool {
+        guard industryAssessmentId != nil else { return false }
+        if industryAssessmentStatus == "ready" { return true }
+        return industryAssessmentStatus == "requires_review" && industryReviewAcknowledged
+    }
+
+    @State private var submittedIndustryFacts: [String: IndustryOperationalFact] = [:]
+
+    @MainActor
+    private func refreshIndustryAssessment(requireReviewAcknowledgement: Bool) async throws {
+        guard let sector = selectedIndustrySector,
+              let workflow = selectedIndustryWorkflow else {
+            throw NSError(
+                domain: "EusoTrip.IndustryVertical",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Choose the operating sector and freight workflow."]
+            )
+        }
+        guard industryFactsReady else {
+            throw NSError(
+                domain: "EusoTrip.IndustryVertical",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Complete every required industry operating fact."]
+            )
+        }
+        mirrorCargoIdentityIntoAttestation()
+        let facts = resolvedIndustryFacts
+        submittedIndustryFacts = facts
+        let response: IndustryAssessmentOutput = try await EusoTripAPI.shared.mutation(
+            "industryVerticals.assessDraft",
+            input: IndustryAssessmentInput(
+                clientRequestId: industryAssessmentRequestId.uuidString.lowercased(),
+                sectorId: sector.sectorId,
+                ruleSetId: sector.ruleSet.id,
+                workflowId: workflow.workflowId,
+                transportMode: transportMode.rawValue,
+                originCountryCode: originCountryCode.uppercased(),
+                destinationCountryCode: destinationCountryCode.uppercased(),
+                productName: nonBlank(properShippingName),
+                cargoType: cargoType.rawValue,
+                dangerousGoodsStatus: cargoAttestation.wireStatus,
+                classificationSource: cargoAttestation.wireSource,
+                classificationEvidenceRef: cargoAttestation.wireEvidenceRef,
+                unNumber: cargoAttestation.wireUnNumber,
+                properShippingName: cargoAttestation.wireProperShippingName,
+                hazmatClass: cargoAttestation.wireHazmatClass,
+                packingGroupStatus: cargoAttestation.wirePackingGroupStatus,
+                packingGroup: cargoAttestation.wirePackingGroup,
+                technicalName: cargoAttestation.wireTechnicalName,
+                emergencyPhone: cargoAttestation.wireEmergencyPhone,
+                subsidiaryHazards: cargoAttestation.wireSubsidiaryHazards,
+                packagingType: cargoAttestation.wirePackagingType,
+                equipmentType: equipmentType.rawValue,
+                quantity: parseDouble(weightText),
+                quantityUnit: parseDouble(weightText) == nil ? nil : weightUnit.rawValue,
+                temperatureMin: parseDouble(reeferTempLowText),
+                temperatureMax: parseDouble(reeferTempHighText),
+                temperatureUnit: (!reeferTempLowText.isEmpty || !reeferTempHighText.isEmpty)
+                    ? nonBlank(reeferTemperatureUnit)
+                    : nil,
+                operationalFacts: facts.isEmpty ? nil : facts
+            )
+        )
+        industryAssessmentId = response.assessmentId
+        industryAssessmentStatus = response.status
+        industryAssessmentWarnings = response.result.warnings
+        if response.status == "blocked" {
+            throw NSError(
+                domain: "EusoTrip.IndustryVertical",
+                code: 3,
+                userInfo: [
+                    NSLocalizedDescriptionKey: response.result.blockingReasons.joined(separator: " ")
+                ]
+            )
+        }
+        if response.status == "needs_input" {
+            throw NSError(
+                domain: "EusoTrip.IndustryVertical",
+                code: 4,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Complete: \(response.result.requiredInputs.joined(separator: ", "))."
+                ]
+            )
+        }
+        if requireReviewAcknowledgement,
+           response.status == "requires_review",
+           !industryReviewAcknowledged {
+            throw NSError(
+                domain: "EusoTrip.IndustryVertical",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Review and acknowledge the industry coverage before posting."]
+            )
+        }
+    }
+
+    private func jurisdictionPolicyRequest() throws -> JurisdictionPolicyResolveRequest {
+        guard countrySelectionIsValid, hasPickupDate else {
+            throw NSError(
+                domain: "EusoTrip.JurisdictionPolicy",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Choose both countries and the pickup time first."]
+            )
+        }
+        return JurisdictionPolicyResolveRequest(
+            context: JurisdictionPolicyRequestContext(
+                origin: JurisdictionPolicyLocationRequest(countryCode: originCountryCode.uppercased()),
+                destination: JurisdictionPolicyLocationRequest(countryCode: destinationCountryCode.uppercased()),
+                corridor: [],
+                routeKeys: [],
+                nodeIds: [],
+                mode: transportMode.rawValue,
+                participantRoles: [],
+                vertical: selectedIndustryWorkflowId.isEmpty ? nil : selectedIndustryWorkflowId,
+                productName: nonBlank(properShippingName),
+                productFamily: selectedIndustrySectorId.isEmpty ? nil : selectedIndustrySectorId,
+                unNumber: nonBlank(unNumber),
+                hazardClasses: nonBlank(hazmatClass).map { [$0] } ?? [],
+                hsCode: nil,
+                stccCode: nil,
+                equipmentTypes: transportMode == .truck ? [equipmentType.rawValue] : [],
+                vesselTypes: transportMode == .vessel || transportMode == .barge ? [equipmentType.rawValue] : [],
+                railCarTypes: transportMode == .rail ? [equipmentType.rawValue] : [],
+                facilityTypes: [],
+                authorizations: [],
+                documents: [],
+                effectiveAt: isoDate(pickupDate)
+            )
+        )
+    }
+
+    @MainActor
+    private func refreshJurisdictionPolicy() async throws {
+        let policy = try await JurisdictionPolicyAuthorityClient.resolve(jurisdictionPolicyRequest())
+        jurisdictionPolicy = policy
+        guard jurisdictionPolicyReady else {
+            let reasons = (policy.reasonCodes ?? [])
+                .compactMap(EusoDisplayText.token)
+                .joined(separator: ", ")
+            throw NSError(
+                domain: "EusoTrip.JurisdictionPolicy",
+                code: 2,
+                userInfo: [
+                    NSLocalizedDescriptionKey: reasons.isEmpty
+                        ? "The current country and cargo policy is not fully evidenced."
+                        : "Country policy is not ready: \(reasons)."
+                ]
+            )
+        }
+    }
+
+    private var jurisdictionPolicyReady: Bool {
+        guard let policy = jurisdictionPolicy else { return false }
+        return policy.hasCompleteEvidenceEnvelope
+            && policy.mode.lowercased() == transportMode.rawValue
+            && policy.originCountry.uppercased() == originCountryCode.uppercased()
+            && policy.destinationCountry.uppercased() == destinationCountryCode.uppercased()
+    }
+
+    @MainActor
+    private func prepareCommitAuthorityForReview() async {
+        isAssessingIndustry = true
+        industryAssessmentError = nil
+        do {
+            try await refreshIndustryAssessment(requireReviewAcknowledgement: false)
+        } catch {
+            industryAssessmentError = (error as? EusoTripAPIError)?.errorDescription
+                ?? error.localizedDescription
+        }
+        isAssessingIndustry = false
+
+        isResolvingJurisdictionPolicy = true
+        jurisdictionPolicyError = nil
+        do {
+            try await refreshJurisdictionPolicy()
+        } catch {
+            jurisdictionPolicyError = (error as? EusoTripAPIError)?.errorDescription
+                ?? error.localizedDescription
+        }
+        isResolvingJurisdictionPolicy = false
     }
 
     /// State-overweight pre-flight. Renders nothing when the typed
@@ -3532,13 +4727,16 @@ struct ShipperPostLoad: View {
     @ViewBuilder
     private var overweightComplianceCard: some View {
         let weightLbs = parseWeightLbs(weightText, unit: weightUnit)
-        let oState = originStateCode ?? Self.stateFromLane(origin)
-        let dState = destStateCode ?? Self.stateFromLane(destination)
-        let oLimit = Self.stateWeightLimit(oState)
-        let dLimit = Self.stateWeightLimit(dState)
+        let originIsUS = originISOCode == "US"
+        let destinationIsUS = destinationISOCode == "US"
+        let oState = originIsUS ? (originStateCode ?? Self.stateFromLane(origin)) : ""
+        let dState = destinationIsUS ? (destStateCode ?? Self.stateFromLane(destination)) : ""
+        let oLimit = oState.isEmpty ? 0 : Self.stateWeightLimit(oState)
+        let dLimit = dState.isEmpty ? 0 : Self.stateWeightLimit(dState)
         let oOver = !oState.isEmpty && weightLbs > Double(oLimit)
         let dOver = !dState.isEmpty && weightLbs > Double(dLimit)
         let anyOver = oOver || dOver
+        let bindingUSLimit = [oLimit, dLimit].filter { $0 > 0 }.min() ?? 0
         // State weight limits are HIGHWAY truck limits (federal 80k lb
         // + per-state exceptions). They do not apply to rail (FRA /
         // car-specific) or vessel/barge (vessel class deadweight).
@@ -3546,14 +4744,14 @@ struct ShipperPostLoad: View {
         // the overweight warning because the card never checked the
         // transport mode — vessel-DWT-scale weights ALWAYS exceed
         // truck-axle-scale state limits.
-        let modeAppliesToStateLimits = (transportMode == .truck)
+        let modeAppliesToStateLimits = laneUsesUSRoadRules
         if modeAppliesToStateLimits, weightLbs > 0 && (oOver || dOver) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "scalemass.fill")
                         .font(.system(size: 11, weight: .heavy))
                         .foregroundStyle(Brand.warning)
-                    Text("OVERWEIGHT LANE")
+                    Text("US ENDPOINT WEIGHT CHECK")
                         .font(.system(size: 9, weight: .heavy)).tracking(0.6)
                         .foregroundStyle(Brand.warning)
                     Spacer(minLength: 0)
@@ -3579,7 +4777,7 @@ struct ShipperPostLoad: View {
                             .padding(.horizontal, 10).padding(.vertical, 6)
                             .background(Capsule().fill(LinearGradient.diagonal))
                     }.buttonStyle(.plain)
-                    if let split = suggestedSplit(weightLbs: weightLbs, limit: min(oLimit, dLimit)) {
+                    if let split = suggestedSplit(weightLbs: weightLbs, limit: bindingUSLimit) {
                         Text("or split into \(split) loads")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(palette.textSecondary)
@@ -3595,14 +4793,14 @@ struct ShipperPostLoad: View {
                 RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
                     .strokeBorder(Brand.warning.opacity(0.35), lineWidth: 1)
             )
-        } else if modeAppliesToStateLimits, weightLbs > 0 && !anyOver && !oState.isEmpty && !dState.isEmpty {
+        } else if modeAppliesToStateLimits, weightLbs > 0 && !anyOver && bindingUSLimit > 0 {
             // Subtle green confirmation so the wizard tells the user
             // the lane passes the gate — silence is ambiguous.
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.seal.fill")
                     .font(.system(size: 10, weight: .heavy))
                     .foregroundStyle(Brand.success)
-                Text("\(Int(weightLbs).formatted()) lb within \(oState)/\(dState) gross-weight limits")
+                Text("\(Int(weightLbs).formatted()) lb within the declared U.S. endpoint limit")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(palette.textSecondary)
             }
@@ -3620,7 +4818,9 @@ struct ShipperPostLoad: View {
         if !trimmed.isEmpty {
             return String(trimmed.prefix(200))
         }
-        return cargoType.rawValue.replacingOccurrences(of: "_", with: " ")
+        return EusoDisplayText.cargoType(cargoType.rawValue)
+            ?? EusoDisplayText.token(cargoType.rawValue)
+            ?? "Cargo type unavailable"
     }
 
     /// Equipment-agent vertical: "TRUCK" | "RAIL" | "VESSEL".
@@ -3824,7 +5024,7 @@ struct ShipperPostLoad: View {
     /// (memory: feedback_doctrine_parity).
     @ViewBuilder
     private var hazmatComplianceCard: some View {
-        if !hazmatClass.isEmpty {
+        if !hazmatClass.isEmpty, laneUsesUSRoadRules {
             let trailerCode = trailerHazmatCode(for: equipmentType)
             let allowedClasses = Self.trailerHazmatAllowed[trailerCode] ?? []
             let trailerOk = allowedClasses.contains(hazmatClass)
@@ -3899,18 +5099,20 @@ struct ShipperPostLoad: View {
     private func trailerHazmatCode(for choice: EquipmentChoice) -> String {
         switch choice {
         case .tankerHazmat, .tankerPetro, .tankerLiquid, .vesselTanker,
-             .railTankLiquid, .vesselISOTank:
+             .railTankLiquid, .vesselISOTank, .waterTank:
             return "liquid_tank"
         case .tankerGas, .railTankGas, .vesselLNG:
             return "gas_tank"
         case .dryVan, .powerOnly, .hotShot,
-             .railBoxcar, .railReeferBoxcar:
+             .railBoxcar, .railReeferBoxcar, .livestockCattlePot,
+             .autoCarrier, .curtainSide:
             return "dry_van"
         case .reefer, .vesselReeferContainer:
             return "reefer"
         case .flatbed, .stepDeck, .conestoga, .oversized, .lowboy,
              .railFlatcar, .railCenterbeam, .railGondola, .railHopper,
-             .railAutoRack, .vesselRoRo:
+             .railAutoRack, .vesselRoRo, .pneumaticTank, .endDump,
+             .logTrailer:
             return "flatbed"
         case .container, .railCOFC, .railIntermodal,
              .vesselContainer, .vesselBulk:
@@ -4066,8 +5268,10 @@ struct ShipperPostLoad: View {
                     : nil,
                 vertical: equipmentRecommenderVerticalString(),
                 companyId: Int(session.user?.companyId ?? ""),
-                originState: originStateCode,
-                destState: destStateCode,
+                originState: originISOCode == "US" ? originStateCode : nil,
+                destState: destinationISOCode == "US" ? destStateCode : nil,
+                originCountry: originISOCode,
+                destinationCountry: destinationISOCode,
                 isOverdimensional: equipmentType == .oversized
                     || equipmentType == .lowboy,
                 cargoTypeRaw: cargoType.rawValue,
@@ -4087,9 +5291,10 @@ struct ShipperPostLoad: View {
                 // not just cargo-category-aware.
                 reeferTempLow: reeferTempLowText,
                 reeferTempHigh: reeferTempHighText,
-                oversizeLengthFt: Double(oversizeLengthText.trimmingCharacters(in: .whitespaces)),
-                oversizeWidthFt: Double(oversizeWidthText.trimmingCharacters(in: .whitespaces)),
-                oversizeHeightFt: Double(oversizeHeightText.trimmingCharacters(in: .whitespaces)),
+                reeferTemperatureUnit: reeferTemperatureUnit,
+                oversizeLengthFt: oversizeDimensionInFeet(oversizeLengthText),
+                oversizeWidthFt: oversizeDimensionInFeet(oversizeWidthText),
+                oversizeHeightFt: oversizeDimensionInFeet(oversizeHeightText),
                 onApply: { applyRecommendedTrailerKey($0) },
                 currentSelection: equipmentType.rawValue
             )
@@ -4189,6 +5394,7 @@ struct ShipperPostLoad: View {
             commodityName: ergMatch?.name ?? properShippingName,
             reeferLowText: reeferTempLowText,
             reeferHighText: reeferTempHighText,
+            temperatureUnit: reeferTemperatureUnit,
             preCoolRequired: preCoolRequired,
             continuousMode: continuousMode,
             flatbedStraps: flatbedStraps,
@@ -4196,16 +5402,13 @@ struct ShipperPostLoad: View {
             flatbedChains: flatbedChains,
             flatbedEdgeProtectors: flatbedEdgeProtectors,
             oversizePermits: oversizePermits,
-            // COUNTRY DIMENSION (Wave C): a load being posted is by
-            // definition on its origin leg, so the preview renders the
-            // ORIGIN state's regulatory group (DOT vs SCT vs TDG placards,
-            // credentials, units) — resolved via the same state→country
-            // rule the server uses to mint loads.originCountry. An
-            // un-geocoded / unknown origin renders the US default.
+            // A draft is on its origin leg. Use the exact verified ISO country
+            // already selected by the shipper; state/province inference is
+            // ambiguous globally and must never paint US markings on an
+            // international asset. Unsupported authored countries receive the
+            // neutral equipment rendering.
             country: LoadAnimationContext.svgCountry(
-                forState: (originStateCode?.isEmpty == false)
-                    ? originStateCode
-                    : Self.stateFromLane(origin)
+                forCountryCode: originCountryCode
             )
         )
         .frame(height: 180)
@@ -4217,45 +5420,48 @@ struct ShipperPostLoad: View {
     // and Step 3 of 4 had no hazmat fields to fill in (blocked
     // Continue). Equivalent fall-throughs existed for rail tank
     // cars and rail reefer / centerbeam / gondola / flatcar.
-    @ViewBuilder
-    private var equipmentSubform: some View {
+    private var equipmentSubform: AnyView {
         // Animation always renders — silhouette adapts to every
         // equipment + product choice. Subform-specific cards stack
         // beneath the animation.
-        equipmentAnimation
-        // Comprehensive, mode/vertical/country-correct requirement options
-        // for EVERY one of the 33 equipment types (data-driven catalog). This
-        // replaces the old `default: EmptyView()` (18+ types had no form) and
-        // gives tankers their REAL per-mode connections (vessel flanges, rail
-        // BOV, ISO T-codes) instead of blanket truck cam-locks.
-        catalogRequirementsSection
+        AnyView(VStack(alignment: .leading, spacing: Space.s5) {
+            AnyView(equipmentAnimation)
+            // Comprehensive, mode/vertical/country-correct requirement options
+            // for EVERY one of the 33 equipment types (data-driven catalog). This
+            // replaces the old `default: EmptyView()` (18+ types had no form) and
+            // gives tankers their REAL per-mode connections (vessel flanges, rail
+            // BOV, ISO T-codes) instead of blanket truck cam-locks.
+            AnyView(catalogRequirementsSection)
+            equipmentSpecificSubform
+            // SINGLE commodity / dangerous-goods identity block — shown for
+            // EVERY equipment type, sourced once from the structured fields.
+            // The per-equipment catalog no longer asks commodity or hazmat
+            // class (those groups were removed), so this is the only place
+            // the load's product + UN/Class/PG/PSN is captured.
+            equipmentCargoIdentityCard
+            // 2026-08-07 — the attestation itself, on EVERY cargo type. The
+            // cards above capture the cargo's IDENTITY; this captures the
+            // poster's legal DETERMINATION about it plus the evidence behind
+            // it. `shippers.create` requires it either way, and a hazmat chip
+            // is not a classification.
+            AnyView(cargoClassificationCard)
+        })
+    }
+
+    private var equipmentSpecificSubform: AnyView {
         switch equipmentType {
         case .reefer, .railReeferBoxcar, .vesselReeferContainer:
-            reeferSubform   // structured LOW/HIGH temperature window
+            return AnyView(reeferSubform)
         default:
-            EmptyView()
+            return AnyView(EmptyView())
         }
-        // SINGLE commodity / dangerous-goods identity block — shown for
-        // EVERY equipment type, sourced once from the structured fields.
-        // The per-equipment catalog no longer asks commodity or hazmat
-        // class (those groups were removed), so this is the only place
-        // the load's product + UN/Class/PG/PSN is captured:
-        //   • hazmat-flavored cargo → universal Dangerous-goods card
-        //     (UN / Class / PG / PSN + ERG lookup, the sole owner of
-        //     {UN, hazmatClass, packingGroup, PSN}).
-        //   • non-hazmat cargo      → ERG-parity commodity lookup
-        //     (chemical / petroleum / reefer / container / STCC).
+    }
+
+    private var equipmentCargoIdentityCard: AnyView {
         if cargoType.isHazmatFlavored {
-            dangerousGoodsCard
-        } else {
-            commodityLookupCard
+            return AnyView(dangerousGoodsCard)
         }
-        // 2026-08-07 — the attestation itself, on EVERY cargo type. The
-        // cards above capture the cargo's IDENTITY; this captures the
-        // poster's legal DETERMINATION about it plus the evidence behind
-        // it. `shippers.create` requires it either way, and a hazmat chip
-        // is not a classification.
-        cargoClassificationCard
+        return AnyView(commodityLookupCard)
     }
 
     // MARK: - Cargo-classification attestation (shared primitive)
@@ -4448,7 +5654,18 @@ struct ShipperPostLoad: View {
              .railTankLiquid, .railTankGas:
             return tankerSubformLabel
         default:
-            return "DANGEROUS GOODS · 49 CFR 172"
+            switch transportMode {
+            case .vessel:
+                return "DANGEROUS GOODS · IMDG CARGO IDENTITY"
+            case .truck where laneUsesUSRoadRules:
+                return "DANGEROUS GOODS · US ROAD IDENTITY"
+            case .rail where laneUsesUSRailRules:
+                return "DANGEROUS GOODS · US RAIL IDENTITY"
+            case .barge where laneUsesUSInlandRules:
+                return "DANGEROUS GOODS · US INLAND-WATERWAY IDENTITY"
+            default:
+                return "DANGEROUS GOODS · COUNTRY POLICY IDENTITY"
+            }
         }
     }
 
@@ -4555,6 +5772,14 @@ struct ShipperPostLoad: View {
                 Text(err)
                     .font(EType.caption)
                     .foregroundStyle(Brand.warning)
+            } else if let reason = commodityLookupUnavailableReason {
+                Text(reason)
+                    .font(EType.caption)
+                    .foregroundStyle(Brand.warning)
+            } else if !properShippingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text("Entered by shipper · no evidence-backed product profile selected")
+                    .font(EType.caption)
+                    .foregroundStyle(palette.textTertiary)
             }
         }
         .padding(Space.s3)
@@ -4562,6 +5787,14 @@ struct ShipperPostLoad: View {
         .overlay(RoundedRectangle(cornerRadius: Radius.lg)
                     .strokeBorder(LinearGradient.diagonal.opacity(0.45), lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: Radius.lg))
+        .onChange(of: properShippingName) { _, value in
+            guard let match = commodityMatch else { return }
+            if value.trimmingCharacters(in: .whitespacesAndNewlines)
+                != match.name.trimmingCharacters(in: .whitespacesAndNewlines) {
+                commodityMatch = nil
+                commodityLookupUnavailableReason = nil
+            }
+        }
     }
 
     /// Compact "commodity matched" chip — product name + category +
@@ -4581,6 +5814,10 @@ struct ShipperPostLoad: View {
                     .font(EType.caption)
                     .foregroundStyle(palette.textSecondary)
                     .lineLimit(1)
+                Text(commodityEvidenceSubtitle(m))
+                    .font(EType.caption)
+                    .foregroundStyle(palette.textTertiary)
+                    .lineLimit(2)
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
@@ -4595,10 +5832,35 @@ struct ShipperPostLoad: View {
         if let code = m.code, !code.isEmpty { bits.append(code) }
         if let cat = m.category, !cat.isEmpty { bits.append(cat) }
         if let lo = m.tempLowF, let hi = m.tempHighF {
-            bits.append("\(Int(lo))–\(Int(hi)) °F")
+            if let displayLow = displayTemperature(fromFahrenheit: lo),
+               let displayHigh = displayTemperature(fromFahrenheit: hi) {
+                bits.append(
+                    "\(formatTemperature(displayLow))–\(formatTemperature(displayHigh)) °\(reeferTemperatureUnit)"
+                )
+            } else {
+                bits.append("Catalog range \(formatTemperature(lo))–\(formatTemperature(hi)) °F")
+            }
         }
         if let note = m.note, !note.isEmpty { bits.append(note) }
-        return bits.isEmpty ? "Selected" : bits.joined(separator: " · ")
+        return bits.isEmpty ? "Product identity" : bits.joined(separator: " · ")
+    }
+
+    private func commodityEvidenceSubtitle(_ m: CommodityLookupAPI.CommodityHit) -> String {
+        var bits: [String] = []
+        if let source = m.sourceName ?? m.sourceKey, !source.isEmpty {
+            bits.append(source)
+        }
+        if let status = m.evidenceStatus, !status.isEmpty {
+            bits.append(EusoDisplayText.token(status) ?? "Status unavailable")
+        }
+        switch m.freshnessState {
+        case "current": bits.append("current")
+        case "no_declared_refresh_policy": bits.append("no refresh interval declared")
+        case "stale": bits.append("stale")
+        case "unknown": bits.append("freshness unknown")
+        default: break
+        }
+        return bits.isEmpty ? m.selectionBlockReason : bits.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -4608,7 +5870,7 @@ struct ShipperPostLoad: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 10, weight: .heavy))
                     .foregroundStyle(Brand.warning)
-                Text("HAZMAT · 49 CFR 172")
+                Text(hazmatIdentityFrameworkLabel)
                     .font(EType.micro).tracking(0.6)
                     .foregroundStyle(palette.textTertiary)
                 Spacer(minLength: 0)
@@ -4642,7 +5904,7 @@ struct ShipperPostLoad: View {
             if isLookingUpERG {
                 HStack(spacing: 6) {
                     ProgressView().scaleEffect(0.6).tint(LinearGradient.diagonal)
-                    Text("Looking up UN in ERG database…")
+                    Text("Looking up the UN number in the Emergency Response Guide…")
                         .font(EType.caption)
                         .foregroundStyle(palette.textSecondary)
                 }
@@ -4653,6 +5915,21 @@ struct ShipperPostLoad: View {
                     .font(EType.caption)
                     .foregroundStyle(Brand.warning)
             }
+        }
+    }
+
+    private var hazmatIdentityFrameworkLabel: String {
+        switch transportMode {
+        case .vessel:
+            return "IMDG · REGULATED CARGO"
+        case .truck where laneUsesUSRoadRules:
+            return "US HAZMAT · REGULATED CARGO"
+        case .rail where laneUsesUSRailRules:
+            return "US RAIL HAZMAT · REGULATED CARGO"
+        case .barge where laneUsesUSInlandRules:
+            return "US INLAND WATER · REGULATED CARGO"
+        default:
+            return "DANGEROUS GOODS · REGULATED CARGO"
         }
     }
 
@@ -4729,15 +6006,26 @@ struct ShipperPostLoad: View {
     /// catalyst's dispatcher to the right paperwork pack (MC-306 truck
     /// vs IMO 2/IMO 3 vessel cert vs MC-331 cryo gas).
     private var tankerSubformLabel: String {
-        switch (equipmentType, cargoType.isHazmatFlavored) {
-        case (.vesselTanker, true):  return "VESSEL TANKER · HAZMAT REQUIREMENTS"
-        case (.vesselTanker, false): return "VESSEL TANKER REQUIREMENTS"
-        case (.tankerHazmat, _):     return "TANKER · HAZMAT (DOT-407) REQUIREMENTS"
-        case (.tankerPetro, _):      return "TANKER · PETROLEUM (MC-306) REQUIREMENTS"
-        case (.tankerLiquid, true):  return "TANKER · LIQUID BULK (MC-307) · HAZMAT"
-        case (.tankerLiquid, false): return "TANKER · LIQUID BULK (MC-307) REQUIREMENTS"
-        case (.tankerGas, _):        return "TANKER · GAS/CRYO (MC-331) REQUIREMENTS"
-        default:                     return "TANKER REQUIREMENTS"
+        switch (equipmentType, cargoType.isHazmatFlavored, laneUsesUSRoadRules) {
+        case (.vesselTanker, true, _), (.vesselLNG, true, _), (.vesselISOTank, true, _):
+            return "VESSEL TANK · IMDG DANGEROUS-GOODS REQUIREMENTS"
+        case (.vesselTanker, false, _), (.vesselLNG, false, _), (.vesselISOTank, false, _):
+            return "VESSEL TANK · CARGO REQUIREMENTS"
+        case (.railTankLiquid, true, _), (.railTankGas, true, _):
+            return "RAIL TANK CAR · DANGEROUS-GOODS REQUIREMENTS"
+        case (.railTankLiquid, false, _), (.railTankGas, false, _):
+            return "RAIL TANK CAR · CARGO REQUIREMENTS"
+        case (.tankerHazmat, _, true):     return "TANKER · HAZMAT (DOT-407) REQUIREMENTS"
+        case (.tankerPetro, _, true):      return "TANKER · PETROLEUM (MC-306) REQUIREMENTS"
+        case (.tankerLiquid, true, true):  return "TANKER · LIQUID BULK (MC-307) · HAZMAT"
+        case (.tankerLiquid, false, true): return "TANKER · LIQUID BULK (MC-307) REQUIREMENTS"
+        case (.tankerGas, _, true):        return "TANKER · GAS/CRYO (MC-331) REQUIREMENTS"
+        case (.tankerHazmat, _, false):    return "ROAD TANKER · DANGEROUS-GOODS REQUIREMENTS"
+        case (.tankerPetro, _, false):     return "ROAD TANKER · PETROLEUM REQUIREMENTS"
+        case (.tankerLiquid, true, false): return "ROAD TANKER · LIQUID BULK · DANGEROUS GOODS"
+        case (.tankerLiquid, false, false):return "ROAD TANKER · LIQUID-BULK REQUIREMENTS"
+        case (.tankerGas, _, false):       return "ROAD TANKER · GAS/CRYOGENIC REQUIREMENTS"
+        default:                           return "TANKER REQUIREMENTS"
         }
     }
 
@@ -4802,16 +6090,39 @@ struct ShipperPostLoad: View {
                 // target temp window for the cargo they're shipping
                 // before they type the actual range.
                 if let band = reeferTargetBand {
-                    Text(band.label)
+                    Text(reeferTargetBandLabel(band))
                         .font(.system(size: 8, weight: .heavy)).tracking(0.6)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Capsule().fill(band.tint))
                 }
             }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("CONTRACT TEMPERATURE UNIT")
+                    .font(EType.micro)
+                    .foregroundStyle(palette.textTertiary)
+                Picker("Contract temperature unit", selection: $reeferTemperatureUnit) {
+                    Text("Celsius · °C").tag("C")
+                    Text("Fahrenheit · °F").tag("F")
+                }
+                .pickerStyle(.segmented)
+                if reeferTemperatureUnit.isEmpty {
+                    Text("Choose the unit written into the rate confirmation and handling instructions.")
+                        .font(EType.caption)
+                        .foregroundStyle(Brand.warning)
+                }
+            }
             HStack(spacing: 8) {
-                reeferTempField(label: "LOW °F",  binding: $reeferTempLowText,  placeholder: "33")
-                reeferTempField(label: "HIGH °F", binding: $reeferTempHighText, placeholder: "40")
+                reeferTempField(
+                    label: "LOW",
+                    binding: $reeferTempLowText,
+                    placeholder: reeferTemperatureUnit == "C" ? "1" : "33"
+                )
+                reeferTempField(
+                    label: "HIGH",
+                    binding: $reeferTempHighText,
+                    placeholder: reeferTemperatureUnit == "C" ? "4" : "40"
+                )
             }
             // 2026-05-17 — Inline validation card. Renders only when
             // the typed range has something wrong: low ≥ high, range
@@ -4861,7 +6172,7 @@ struct ShipperPostLoad: View {
     /// in the reefer subform header so the user knows which window
     /// applies to their cargo before they type.
     private struct ReeferBand {
-        let label: String
+        let name: String
         let lowF: Double
         let highF: Double
         let tint: Color
@@ -4872,25 +6183,32 @@ struct ShipperPostLoad: View {
     /// fresh produce + dairy, ambient for shelf-stable. Returns nil
     /// for non-refrigerated cargo so the pill doesn't render.
     private var reeferTargetBand: ReeferBand? {
-        guard equipmentType == .reefer else { return nil }
+        guard usesReeferContract else { return nil }
         let commodity = properShippingName.lowercased()
         let frozenKeywords  = ["frozen", "ice cream", "ice-cream", "icecream"]
         let chilledKeywords = ["produce", "fresh", "dairy", "milk", "berries", "lettuce", "fish", "seafood", "poultry", "beef", "pork"]
         let ambientKeywords = ["pharma", "wine", "chocolate", "ambient"]
         if frozenKeywords.contains(where: commodity.contains) {
-            return ReeferBand(label: "FROZEN -20 to 0 °F", lowF: -20, highF: 0, tint: Brand.blue)
+            return ReeferBand(name: "FROZEN", lowF: -20, highF: 0, tint: Brand.blue)
         }
         if chilledKeywords.contains(where: commodity.contains) {
-            return ReeferBand(label: "CHILLED 32 to 40 °F", lowF: 32, highF: 40, tint: Brand.info)
+            return ReeferBand(name: "CHILLED", lowF: 32, highF: 40, tint: Brand.info)
         }
         if ambientKeywords.contains(where: commodity.contains) {
-            return ReeferBand(label: "AMBIENT 50 to 70 °F", lowF: 50, highF: 70, tint: Brand.success)
+            return ReeferBand(name: "AMBIENT", lowF: 50, highF: 70, tint: Brand.success)
         }
         // Cargo type alone: refrigerated → chilled by default.
         if cargoType == .refrigerated {
-            return ReeferBand(label: "CHILLED 32 to 40 °F", lowF: 32, highF: 40, tint: Brand.info)
+            return ReeferBand(name: "CHILLED", lowF: 32, highF: 40, tint: Brand.info)
         }
         return nil
+    }
+
+    private func reeferTargetBandLabel(_ band: ReeferBand) -> String {
+        let unit = reeferTemperatureUnit == "C" ? "C" : "F"
+        let low = reeferTemperatureUnit == "C" ? (band.lowF - 32) * 5 / 9 : band.lowF
+        let high = reeferTemperatureUnit == "C" ? (band.highF - 32) * 5 / 9 : band.highF
+        return "\(band.name) \(formatTemperature(low)) to \(formatTemperature(high)) °\(unit)"
     }
 
     /// Return a one-line issue string when the typed range is wrong,
@@ -4901,21 +6219,44 @@ struct ShipperPostLoad: View {
         let lowStr  = reeferTempLowText.trimmingCharacters(in: .whitespaces)
         let highStr = reeferTempHighText.trimmingCharacters(in: .whitespaces)
         if lowStr.isEmpty && highStr.isEmpty { return nil }
-        guard let low = Double(lowStr), let high = Double(highStr) else {
-            return "Enter numeric °F values for both LOW and HIGH."
+        guard reeferTemperatureUnit == "F" || reeferTemperatureUnit == "C" else {
+            return "Choose Celsius or Fahrenheit for this contract range."
         }
-        // Reefer trailer hardware envelope (Carrier / Thermo King
-        // standard units operate ~-30°F to ~80°F).
-        if low < -30 { return "Low temp \(Int(low))°F is below the reefer hardware floor (-30°F)." }
-        if high > 80 { return "High temp \(Int(high))°F exceeds the reefer hardware ceiling (80°F)." }
+        guard let low = Double(lowStr), let high = Double(highStr) else {
+            return "Enter numeric °\(reeferTemperatureUnit) values for both LOW and HIGH."
+        }
         if low > high { return "Low temp must be less than or equal to high temp." }
+        guard let lowF = fahrenheitTemperature(from: low),
+              let highF = fahrenheitTemperature(from: high) else { return nil }
+        // Broad conventional equipment envelope. A value beyond it is an
+        // explicit specialty-equipment warning, not a false universal ban.
+        if lowF < -30 {
+            return "The low setpoint is outside the conventional reefer envelope. Confirm specialty equipment."
+        }
+        if highF > 80 {
+            return "The high setpoint is outside the conventional reefer envelope. Confirm specialty equipment."
+        }
         if let band = reeferTargetBand {
             // No overlap = the range is wrong for the commodity.
-            if high < band.lowF || low > band.highF {
-                return "\(Int(low))–\(Int(high))°F does not overlap the \(band.label) window. Verify cargo + temp."
+            if highF < band.lowF || lowF > band.highF {
+                return "The declared range does not overlap the \(reeferTargetBandLabel(band)) handling window. Verify the product evidence."
             }
         }
         return nil
+    }
+
+    private var usesReeferContract: Bool {
+        equipmentType == .reefer
+            || equipmentType == .railReeferBoxcar
+            || equipmentType == .vesselReeferContainer
+    }
+
+    private var reeferContractReady: Bool {
+        guard usesReeferContract else { return true }
+        guard reeferTemperatureUnit == "F" || reeferTemperatureUnit == "C",
+              let low = parseDouble(reeferTempLowText),
+              let high = parseDouble(reeferTempHighText) else { return false }
+        return low <= high
     }
 
     @ViewBuilder
@@ -4933,7 +6274,7 @@ struct ShipperPostLoad: View {
                     .tint(LinearGradient.diagonal)
                     .keyboardType(.numbersAndPunctuation)
                     .frame(width: 60)
-                Text("°F")
+                Text(reeferTemperatureUnit.isEmpty ? "°?" : "°\(reeferTemperatureUnit)")
                     .font(EType.mono(.micro)).tracking(0.4)
                     .foregroundStyle(palette.textTertiary)
             }
@@ -4969,17 +6310,39 @@ struct ShipperPostLoad: View {
                     .onTapGesture { flatbedEdgeProtectors.toggle() }
             }
             HStack(spacing: 8) {
-                hazmatTextField(label: "Length (ft)", text: $oversizeLengthText, placeholder: "53", width: 110)
-                hazmatTextField(label: "Width (ft)",  text: $oversizeWidthText,  placeholder: "8.5", width: 110)
+                hazmatTextField(
+                    label: "Length (\(oversizeDimensionUnit.rawValue))",
+                    text: $oversizeLengthText,
+                    placeholder: oversizeDimensionUnit == .feet ? "53" : "16.2",
+                    width: 110
+                )
+                hazmatTextField(
+                    label: "Width (\(oversizeDimensionUnit.rawValue))",
+                    text: $oversizeWidthText,
+                    placeholder: oversizeDimensionUnit == .feet ? "8.5" : "2.6",
+                    width: 110
+                )
             }
             HStack(spacing: 8) {
-                hazmatTextField(label: "Height (ft)", text: $oversizeHeightText, placeholder: "13.5", width: 110)
+                hazmatTextField(
+                    label: "Height (\(oversizeDimensionUnit.rawValue))",
+                    text: $oversizeHeightText,
+                    placeholder: oversizeDimensionUnit == .feet ? "13.5" : "4.1",
+                    width: 110
+                )
                 Toggle("Permits required",
                        isOn: $oversizePermits.animation(.spring(response: 0.22, dampingFraction: 0.85)))
                     .toggleStyle(GradientToggleStyle())
                     .font(.system(size: 12, weight: .heavy))
                     .foregroundStyle(palette.textPrimary)
             }
+            Picker("Dimension unit", selection: $oversizeDimensionUnit) {
+                ForEach(DimensionUnit.allCases) { unit in
+                    Text(unit.label).tag(unit)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("Oversize dimension unit")
             // Permit Type — only shows when `oversizePermits` is on.
             // Wired to permitType state so the catalyst's dispatcher
             // knows which DOT filing to book against (trip / annual /
@@ -4996,10 +6359,42 @@ struct ShipperPostLoad: View {
         .clipShape(RoundedRectangle(cornerRadius: Radius.lg))
     }
 
-    /// Permit-type chip strip. Surfaces the four real permit families
-    /// a US oversized carrier books against state DOTs plus the
-    /// hazmat-route corridor permit. Drives the eventual filing
-    /// downstream of `shippers.create`.
+    private func oversizeDimensionInFeet(_ raw: String) -> Double? {
+        guard let value = parseDouble(raw), value >= 0 else { return nil }
+        return oversizeDimensionUnit == .meters ? value * 3.280_839_895 : value
+    }
+
+    private func convertOversizeDimensions(from oldUnit: DimensionUnit, to newUnit: DimensionUnit) {
+        guard oldUnit != newUnit else { return }
+        let factor = oldUnit == .feet ? 0.3048 : 3.280_839_895
+        oversizeLengthText = convertedDimensionText(oversizeLengthText, factor: factor)
+        oversizeWidthText = convertedDimensionText(oversizeWidthText, factor: factor)
+        oversizeHeightText = convertedDimensionText(oversizeHeightText, factor: factor)
+    }
+
+    private func convertedDimensionText(_ raw: String, factor: Double) -> String {
+        guard let value = parseDouble(raw) else { return raw }
+        var result = String(format: "%.2f", value * factor)
+        while result.last == "0" { result.removeLast() }
+        if result.last == "." { result.removeLast() }
+        return result
+    }
+
+    /// Permit-type chip strip. The semantic permit family is portable; the
+    /// exact filing authority and thresholds come from the current country
+    /// policy. U.S. copy is shown only when a verified endpoint is in the U.S.
+    private var permitTypeHint: String {
+        guard laneUsesUSRoadRules else { return permitType.hint }
+        switch permitType {
+        case .none:           return "Within declared U.S. limits · no DOT filing"
+        case .tripPermit:     return "Single trip · state-by-state filing"
+        case .annualOversize: return "Annual fleet authorization · repeat lanes"
+        case .superload:      return "Route survey + escort + utility coordination"
+        case .overweightOnly: return "> 80k lb gross / axle exceedance"
+        case .hazmatRoute:    return "Hazmat-routed corridor · U.S. road rule"
+        }
+    }
+
     @ViewBuilder
     private var permitTypePicker: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -5011,7 +6406,7 @@ struct ShipperPostLoad: View {
                     .font(EType.micro).tracking(0.6)
                     .foregroundStyle(palette.textTertiary)
                 Spacer(minLength: 0)
-                Text(permitType.hint)
+                Text(permitTypeHint)
                     .font(.system(size: 8, weight: .heavy)).tracking(0.4)
                     .foregroundStyle(palette.textTertiary)
                     .lineLimit(1)
@@ -5364,13 +6759,27 @@ struct ShipperPostLoad: View {
             ergLookupError = nil
             lastErgQueryKey = ""
             commodityMatch = nil
+            commoditySearchQuery = ""
+            commoditySearchHits = []
             commodityLookupError = nil
+            commodityLookupUnavailableReason = nil
+            commoditySearchTask?.cancel()
+            commoditySearchTask = nil
+            commodityResponseContractVerified = false
+            isSearchingCommodity = false
         } else {
             // Switching TO a hazmat-flavored cargo: drop a stale non-hazmat
             // commodity match (the ERG branch re-pins PSN on UN lookup) so
             // the two lookups never cross-contaminate.
             commodityMatch = nil
+            commoditySearchQuery = ""
+            commoditySearchHits = []
             commodityLookupError = nil
+            commodityLookupUnavailableReason = nil
+            commoditySearchTask?.cancel()
+            commoditySearchTask = nil
+            commodityResponseContractVerified = false
+            isSearchingCommodity = false
         }
     }
 
@@ -5427,7 +6836,7 @@ struct ShipperPostLoad: View {
         case .cases, .cartons:                             return "shippingbox.and.arrow.backward.fill"
         case .rolls, .bundles:                             return "rectangle.stack.fill"
         case .feu, .teu:                                   return "cube.box.fill"
-        case .pieces:                                      return "number"
+        case .pieces, .head:                               return "number"
         }
     }
 
@@ -5441,6 +6850,12 @@ struct ShipperPostLoad: View {
         case .vesselContainer:               return "VESSEL · TEU/FEU = ISO CONTAINER"
         case .vesselBulk:                    return "BULK · METRIC TONS / BUSHELS"
         case .vesselTanker:                  return "VESSEL TANKER · BBL/MT"
+        case .livestockCattlePot:            return "LIVESTOCK · HEAD / MASS"
+        case .autoCarrier:                   return "VEHICLES · UNIT COUNT"
+        case .pneumaticTank, .endDump:       return "DRY BULK · MASS / BUSHELS"
+        case .waterTank:                     return "WATER · L / M³ / GAL"
+        case .logTrailer:                    return "TIMBER · BUNDLES / MASS"
+        case .curtainSide:                   return "CURTAIN SIDE · PALLETS / BUNDLES"
         case .flatbed, .stepDeck, .conestoga, .oversized:
             return "FLATBED · LBS / TONS / PIECES"
         default:                             return ""
@@ -5546,17 +6961,17 @@ struct ShipperPostLoad: View {
         }
         // 3. Equipment type drives the spec when no UN entered yet.
         switch equipmentType {
-        case .tankerHazmat:    return "DOT-407 · awaiting UN"
-        case .tankerPetro:     return "MC-306 · petroleum"
-        case .tankerLiquid:    return "MC-307 · food-grade liner"
-        case .tankerGas:       return "MC-331 · gas / cryo"
+        case .tankerHazmat:    return laneUsesUSRoadRules ? "DOT-407 · awaiting UN" : "Dangerous-goods road tanker · identity pending"
+        case .tankerPetro:     return laneUsesUSRoadRules ? "MC-306 · petroleum" : "Petroleum road tanker"
+        case .tankerLiquid:    return laneUsesUSRoadRules ? "MC-307 · food-grade liner" : "Liquid-bulk road tanker"
+        case .tankerGas:       return laneUsesUSRoadRules ? "MC-331 · gas / cryo" : "Gas / cryogenic road tanker"
         case .reefer:          return reeferTempLowText.isEmpty
-                                       ? "53′ Reefer · spec pending"
-                                       : "53′ Reefer · \(reeferTempLowText)–\(reeferTempHighText)°F"
-        case .flatbed:         return "Flatbed · 48′/53′ · standard"
-        case .stepDeck:        return "Step deck · 48′/53′"
+                                       ? (laneUsesUSRoadRules ? "53′ Reefer · spec pending" : "Reefer · spec pending")
+                                       : "Reefer · \(reeferTempLowText)–\(reeferTempHighText)°\(reeferTemperatureUnit)"
+        case .flatbed:         return laneUsesUSRoadRules ? "Flatbed · 48′/53′ · standard" : "Flatbed · dimensions pending"
+        case .stepDeck:        return laneUsesUSRoadRules ? "Step deck · 48′/53′" : "Step deck · dimensions pending"
         case .conestoga:       return "Conestoga · curtain-side"
-        case .container:       return "20′ / 40′ / 53′ ISO container"
+        case .container:       return laneUsesUSRoadRules ? "20′ / 40′ / 53′ container" : "ISO container · size pending"
         case .oversized:       return oversizeDimsText.contains("-") ? "Oversized · dims pending" : oversizeDimsText
         case .powerOnly:       return "Power-only · driver bring own trailer"
         case .railTOFC:        return "Rail · TOFC (trailer-on-flatcar)"
@@ -5571,6 +6986,13 @@ struct ShipperPostLoad: View {
         // hitting the switch's missing-case error.
         case .lowboy:                return "Lowboy · 53′ heavy-haul deck"
         case .hotShot:               return "Hot shot · gooseneck flatbed"
+        case .livestockCattlePot:    return "Livestock pot · head count + welfare plan"
+        case .autoCarrier:           return "Auto carrier · VIN manifest required"
+        case .pneumaticTank:         return "Pneumatic tank · dry-bulk discharge"
+        case .endDump:               return "End dump · site clearance required"
+        case .waterTank:             return "Water tank · potable status declared separately"
+        case .logTrailer:            return "Log trailer · bunk + securement plan"
+        case .curtainSide:           return "Curtain side · side-load access"
         case .railTankGas:           return "Rail tank car · pressure (gas)"
         case .railTankLiquid:        return "Rail tank car · non-pressure (liquid)"
         case .railBoxcar:            return "Rail boxcar · 50′ / 60′ standard"
@@ -5622,11 +7044,129 @@ struct ShipperPostLoad: View {
     @ViewBuilder
     private var pricingStepBody: some View {
         VStack(alignment: .leading, spacing: Space.s5) {
+            commercialBasisCard
             rateField
             targetRateCard
+            if transportMode == .truck {
+                truckDetentionTermsSection
+            }
             catalystRequirementsCard
             notesField
         }
+    }
+
+    private var commercialBasisCard: some View {
+        VStack(alignment: .leading, spacing: Space.s3) {
+            HStack(spacing: 6) {
+                Image(systemName: "banknote")
+                    .font(.system(size: 10, weight: .heavy))
+                    .foregroundStyle(LinearGradient.diagonal)
+                Text("COMMERCIAL BASIS")
+                    .font(EType.micro).tracking(0.6)
+                    .foregroundStyle(palette.textTertiary)
+                Spacer(minLength: 0)
+                Text("DECLARED · NOT INFERRED")
+                    .font(EType.micro)
+                    .foregroundStyle(palette.textTertiary)
+            }
+
+            HStack(spacing: Space.s3) {
+                commercialMenu(
+                    title: "Currency",
+                    value: currencyCode.isEmpty ? "Choose" : currencyCode,
+                    icon: "coloncurrencysign"
+                ) {
+                    Picker("Currency", selection: $currencyCode) {
+                        Text("Choose currency").tag("")
+                        ForEach(Self.postLoadCurrencies, id: \.self) { code in
+                            Text(code).tag(code)
+                        }
+                    }
+                }
+
+                commercialMenu(
+                    title: "Rate basis",
+                    value: selectedRateUnitLabel ?? "Choose",
+                    icon: "arrow.left.and.right.text.vertical"
+                ) {
+                    Picker("Rate basis", selection: $selectedRateUnit) {
+                        Text("Choose rate basis").tag("")
+                        ForEach(rateUnitOptions) { option in
+                            Text(option.label).tag(option.id)
+                        }
+                    }
+                }
+            }
+
+            Text("Use the currency and basis in the negotiated tender. Cross-border lanes are never converted or relabeled on-device.")
+                .font(EType.caption)
+                .foregroundStyle(palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Space.s4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.bgCard)
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
+                .strokeBorder(palette.borderFaint)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous))
+    }
+
+    private func commercialMenu<MenuContent: View>(
+        title: String,
+        value: String,
+        icon: String,
+        @ViewBuilder menu: () -> MenuContent
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(title, systemImage: icon)
+                .font(EType.micro)
+                .foregroundStyle(palette.textTertiary)
+            menu()
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .tint(palette.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(value)
+                .font(EType.caption)
+                .foregroundStyle(value == "Choose" ? Brand.warning : palette.textSecondary)
+                .lineLimit(1)
+        }
+        .padding(Space.s3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.bgCardSoft)
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+                .strokeBorder(palette.borderFaint)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+    }
+
+    private var truckDetentionTermsSection: some View {
+        VStack(alignment: .leading, spacing: Space.s4) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Truck detention terms")
+                    .font(EType.bodyStrong)
+                    .foregroundStyle(palette.textPrimary)
+                Text("Signed load terms · no platform defaults")
+                    .font(EType.micro)
+                    .foregroundStyle(palette.textTertiary)
+            }
+
+            Divider().overlay(palette.borderFaint)
+            TruckDetentionTermsEditor(draft: $truckDetentionTermsDraft)
+        }
+        .padding(Space.s4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.bgCard)
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+                .strokeBorder(palette.borderFaint)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Truck detention commercial terms")
     }
 
     /// Catalyst requirements — collapsible card. The shipper sets the
@@ -5680,10 +7220,25 @@ struct ShipperPostLoad: View {
                     // truck-only CSA/CDL block no longer leaks into
                     // vessel / rail / barge posts.
                     switch transportMode {
-                    case .truck:  truckCatalystRequirements
+                    case .truck:
+                        if laneUsesUSRoadRules {
+                            truckCatalystRequirements
+                        } else {
+                            countryPolicyEligibilityRequirements
+                        }
                     case .vessel: vesselCatalystRequirements
-                    case .rail:   railCatalystRequirements
-                    case .barge:  bargeCatalystRequirements
+                    case .rail:
+                        if laneUsesUSRailRules {
+                            railCatalystRequirements
+                        } else {
+                            countryPolicyEligibilityRequirements
+                        }
+                    case .barge:
+                        if laneUsesUSInlandRules {
+                            bargeCatalystRequirements
+                        } else {
+                            countryPolicyEligibilityRequirements
+                        }
                     }
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -5703,15 +7258,18 @@ struct ShipperPostLoad: View {
     private var catalystRequirementsSummary: String? {
         switch transportMode {
         case .truck:
+            if !laneUsesUSRoadRules { return "COUNTRY POLICY" }
             if catalystEndorsements.isEmpty && catalystMinSafetyScore == 80 { return nil }
             return "\(catalystEndorsements.count) endorsement\(catalystEndorsements.count == 1 ? "" : "s") · ≥\(Int(catalystMinSafetyScore))"
         case .vessel:
             if catalystVesselRequirements.isEmpty { return nil }
             return "\(catalystVesselRequirements.count) cert\(catalystVesselRequirements.count == 1 ? "" : "s")"
         case .rail:
+            if !laneUsesUSRailRules { return "COUNTRY POLICY" }
             if catalystRailRequirements.isEmpty { return nil }
             return "\(catalystRailRequirements.count) req\(catalystRailRequirements.count == 1 ? "" : "s")"
         case .barge:
+            if !laneUsesUSInlandRules { return "COUNTRY POLICY" }
             if catalystBargeRequirements.isEmpty { return nil }
             return "\(catalystBargeRequirements.count) req\(catalystBargeRequirements.count == 1 ? "" : "s")"
         }
@@ -5838,6 +7396,44 @@ struct ShipperPostLoad: View {
             codes: codes,
             selection: $catalystBargeRequirements
         )
+    }
+
+    /// Non-U.S. ground and inland movements do not accept a renamed U.S.
+    /// credential checklist. Their carrier, asset, crew, dangerous-goods and
+    /// route authorizations come from the current country-policy receipt and
+    /// are revalidated at each transaction boundary.
+    @ViewBuilder
+    private var countryPolicyEligibilityRequirements: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: "globe.americas.fill")
+                    .font(.system(size: 13, weight: .heavy))
+                    .foregroundStyle(LinearGradient.diagonal)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("COUNTRY-BOUND ELIGIBILITY")
+                        .font(EType.micro).tracking(0.6)
+                        .foregroundStyle(palette.textPrimary)
+                    Text("\(laneCountryPath) · \(transportMode.displayName)")
+                        .font(EType.mono(.micro))
+                        .foregroundStyle(palette.textSecondary)
+                }
+            }
+            Text("Carrier, asset, crew, dangerous-goods and route authorizations are resolved from the current jurisdiction receipt at review, then revalidated for bidding, assignment and movement. No U.S. credential is substituted for this lane.")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Image(systemName: jurisdictionPolicyReady ? "checkmark.shield.fill" : "clock.badge.checkmark")
+                    .foregroundStyle(jurisdictionPolicyReady ? Brand.success : Brand.warning)
+                Text(jurisdictionPolicyReady
+                     ? "CURRENT COUNTRY RECEIPT ATTACHED"
+                     : "EXACT RECEIPT RESOLVES AT REVIEW")
+                    .font(.system(size: 9, weight: .heavy)).tracking(0.4)
+                    .foregroundStyle(palette.textTertiary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Country-bound carrier eligibility for \(laneCountryPath)")
     }
 
     /// Shared chip-set builder for the non-truck modes — a heading, a
@@ -5969,11 +7565,11 @@ struct ShipperPostLoad: View {
     private var worldscaleFlatField: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text("WORLDSCALE-100 FLAT (OPTIONAL)")
+                Text("WORLDSCALE-100 FLAT")
                     .font(EType.micro).tracking(0.6)
                     .foregroundStyle(palette.textTertiary)
                 Spacer(minLength: 0)
-                Text("$/MT")
+                Text(worldscaleFlatUnitLabel)
                     .font(.system(size: 8, weight: .heavy, design: .monospaced)).tracking(0.4)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6).padding(.vertical, 2)
@@ -5991,7 +7587,7 @@ struct ShipperPostLoad: View {
                     .keyboardType(.decimalPad)
                     .disabled(isSubmitting)
                     .onChange(of: worldscaleFlatText) { _, _ in recomputeRateCompareIfReady() }
-                Text("$/MT")
+                Text(worldscaleFlatUnitLabel)
                     .font(EType.mono(.micro)).tracking(0.4)
                     .foregroundStyle(palette.textTertiary)
             }
@@ -6000,63 +7596,51 @@ struct ShipperPostLoad: View {
             .overlay(RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
                         .strokeBorder(palette.borderFaint))
             .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
-            Text("The lane's published WS-100 flat. Enter it so ESANG can convert your WS% into $/MT and benchmark it.")
+            Text("Enter the exact published lane flat so ESANG can convert this WS% into \(worldscaleFlatUnitLabel). It is required for a Worldscale quote and is never invented.")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(palette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    /// Short pill label for the rate unit. Mode + equipment driven.
+    private var worldscaleFlatUnitLabel: String {
+        let currency = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return currency.isEmpty ? "ISO/MT" : "\(currency)/MT"
+    }
+
+    /// Short pill label for the explicitly selected rate unit.
     private var rateUnitLabel: String {
-        switch transportMode {
-        case .truck:  return "$/MILE"
-        case .rail:   return "$/TON-MILE"
-        case .vessel:
-            switch equipmentType {
-            case .vesselTanker:    return "WORLDSCALE"
-            case .vesselContainer: return "$/FEU"
-            case .vesselBulk:      return "$/MT"
-            default:               return "USD"
-            }
-        case .barge:  return "$/TON-MILE"
-        }
+        rateUnitOptions.first(where: { $0.id == selectedRateUnit })?.shortLabel
+            ?? "SELECT BASIS"
     }
 
     /// Trailing suffix shown inside the field next to the typed value.
-    /// Reads as "USD" for fiat amounts and "WS" for Worldscale.
+    /// Reads as the exact negotiated currency for fiat amounts and WS for
+    /// Worldscale.
     private var rateUnitSuffix: String {
-        transportMode == .vessel && equipmentType == .vesselTanker ? "WS" : "USD"
+        rateIsWorldscalePct
+            ? "WS"
+            : (currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().isEmpty
+                ? "ISO"
+                : currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
     }
 
     /// SF Symbol leading the rate input. Money for fiat-priced modes,
     /// percent for Worldscale (because WS is a percent-of-flat-rate).
     private var rateUnitIcon: String {
-        transportMode == .vessel && equipmentType == .vesselTanker
-            ? "percent" : "dollarsign.circle"
+        rateIsWorldscalePct ? "percent" : "banknote"
     }
 
     /// Mode-aware explainer copy under the input.
     private var rateUnitHint: String {
-        switch transportMode {
-        case .truck:
-            return "Linehaul total - divided by route miles for the $/mile market compare."
-        case .rail:
-            return "Posted in $ per ton-mile; rail freight industry standard for unit/manifest traffic."
-        case .vessel:
-            switch equipmentType {
-            case .vesselTanker:
-                return "Worldscale percent vs the published flat rate (e.g. WS 75 = 75% of WS 100 flat for the lane). Tanker market norm."
-            case .vesselContainer:
-                return "$ per Forty-foot Equivalent Unit (FEU). Liner trade-lane benchmark."
-            case .vesselBulk:
-                return "$ per Metric Tonne for the full voyage charter (Capesize / Panamax dry bulk)."
-            default:
-                return "Posted rate in USD for the full voyage."
-            }
-        case .barge:
-            return "Posted in $ per ton-mile; inland waterway industry standard."
+        guard let basis = selectedRateUnitLabel else {
+            return "Choose the basis written in the tender or negotiated commercial terms."
         }
+        if rateIsWorldscalePct {
+            return "Worldscale percent against the exact published WS-100 lane flat."
+        }
+        let currency = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return "\(basis) in \(currency.isEmpty ? "the declared ISO currency" : currency). The benchmark uses the same unit and currency only."
     }
 
     /// ESANG AI rate-vs-market meter — replaces the prior stub
@@ -6218,6 +7802,8 @@ struct ShipperPostLoad: View {
             HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
                 Text(headlineRateText(cmp))
                     .font(.system(size: 24, weight: .bold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
                     .foregroundStyle(LinearGradient.diagonal)
                 Text(perUnitSubtitle(cmp))
                     .font(EType.caption).monospacedDigit()
@@ -6265,6 +7851,8 @@ struct ShipperPostLoad: View {
             HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
                 Text(headlineRateText(cmp))
                     .font(.system(size: 24, weight: .bold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
                     .foregroundStyle(palette.textPrimary)
                 Text(perUnitSubtitle(cmp))
                     .font(EType.caption).monospacedDigit()
@@ -6303,6 +7891,8 @@ struct ShipperPostLoad: View {
             HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
                 Text(headlineRateText(cmp))
                     .font(.system(size: 24, weight: .bold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
                     .foregroundStyle(palette.textPrimary)
                 Spacer(minLength: 0)
             }
@@ -6327,6 +7917,8 @@ struct ShipperPostLoad: View {
             HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
                 Text(headlineRateText(cmp))
                     .font(.system(size: 24, weight: .bold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
                     .foregroundStyle(palette.textPrimary)
                 Spacer(minLength: 0)
             }
@@ -6543,6 +8135,7 @@ struct ShipperPostLoad: View {
         VStack(alignment: .leading, spacing: Space.s5) {
             eusoTicketTypeBanner
             reviewSummaryCard
+            commitAuthorityReviewCard
             // 2026-08-07 — the attestation is bound to the same state as the
             // copy on the equipment step, so it reads and edits identically.
             // It is repeated here because this is the screen where the load
@@ -6556,6 +8149,110 @@ struct ShipperPostLoad: View {
             if let toast = templateSaveAck {
                 templateAckBanner(toast)
             }
+        }
+    }
+
+    private var commitAuthorityReviewCard: some View {
+        VStack(alignment: .leading, spacing: Space.s3) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.shield")
+                    .font(.system(size: 11, weight: .heavy))
+                    .foregroundStyle(LinearGradient.diagonal)
+                Text("POSTING AUTHORITY")
+                    .font(EType.micro).tracking(0.6)
+                    .foregroundStyle(palette.textTertiary)
+                Spacer(minLength: 0)
+                if isAssessingIndustry || isResolvingJurisdictionPolicy {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            authorityStatusRow(
+                title: "Industry workflow",
+                detail: selectedIndustryWorkflow?.label ?? "Not selected",
+                ready: industryAssessmentReady,
+                pending: isAssessingIndustry
+            )
+            authorityStatusRow(
+                title: "Country policy",
+                detail: jurisdictionPolicy.map { "v\($0.version) · \($0.policyId)" }
+                    ?? "Not resolved",
+                ready: jurisdictionPolicyReady,
+                pending: isResolvingJurisdictionPolicy
+            )
+
+            if industryAssessmentStatus == "requires_review" {
+                Toggle("I reviewed the industry evidence gaps", isOn: $industryReviewAcknowledged)
+                    .font(EType.caption)
+                    .tint(Brand.success)
+            }
+            if let error = industryAssessmentError, !error.isEmpty {
+                Text(error)
+                    .font(EType.caption)
+                    .foregroundStyle(Brand.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error = jurisdictionPolicyError, !error.isEmpty {
+                Text(error)
+                    .font(EType.caption)
+                    .foregroundStyle(Brand.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                Task { await prepareCommitAuthorityForReview() }
+            } label: {
+                Label("Refresh current evidence", systemImage: "arrow.clockwise")
+                    .font(EType.caption)
+                    .foregroundStyle(palette.textPrimary)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(palette.bgCardSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(isAssessingIndustry || isResolvingJurisdictionPolicy)
+
+            Text("Both receipts are recalculated when you post. Changes to rules, source rights, legal entity, country, cargo, or pickup time require another review.")
+                .font(EType.caption)
+                .foregroundStyle(palette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Space.s4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.bgCard)
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.lg, style: .continuous)
+                .strokeBorder(
+                    industryAssessmentReady && jurisdictionPolicyReady
+                        ? AnyShapeStyle(Brand.success.opacity(0.6))
+                        : AnyShapeStyle(Brand.warning.opacity(0.55))
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: Radius.lg, style: .continuous))
+    }
+
+    private func authorityStatusRow(
+        title: String,
+        detail: String,
+        ready: Bool,
+        pending: Bool
+    ) -> some View {
+        HStack(spacing: Space.s3) {
+            Image(systemName: pending ? "clock" : ready ? "checkmark.circle.fill" : "exclamationmark.circle")
+                .foregroundStyle(pending ? palette.textTertiary : ready ? Brand.success : Brand.warning)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(EType.caption)
+                    .foregroundStyle(palette.textPrimary)
+                Text(detail)
+                    .font(EType.micro)
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+            Text(pending ? "CHECKING" : ready ? "READY" : "NEEDS REVIEW")
+                .font(EType.micro)
+                .foregroundStyle(pending ? palette.textTertiary : ready ? Brand.success : Brand.warning)
         }
     }
 
@@ -6633,28 +8330,41 @@ struct ShipperPostLoad: View {
         return trimmed
     }
 
-    /// Banner showing what EusoTicket the load will generate. Web
-    /// parity: the wizard data IS the EusoTicket. BOL for general
-    /// freight, Run Ticket for crude oil / hazmat / petroleum tanker
-    /// (per-haul measurement), Haul Receipt for the post-POD copy.
-    /// Driver views the same record via 106B; shipper via 303 / 304 /
-    /// 305.
+    /// Document readiness is resolved from the same checksum-bound country
+    /// policy reviewed at commit. Posting opens the transaction ledger; it does
+    /// not pretend that a BOL, waybill, run ticket or ocean document has already
+    /// been issued before the relevant parties and shipment facts exist.
     private var eusoTicketTypeBanner: some View {
-        let (kind, blurb, icon) = eusoTicketKindForCurrentSelection
+        let plan = transactionDocumentPlan
         return HStack(alignment: .center, spacing: 12) {
             ZStack {
-                Circle().fill(LinearGradient.diagonal).frame(width: 40, height: 40)
-                Image(systemName: icon)
+                Circle()
+                    .fill(plan.ready ? Brand.success.opacity(0.18) : Brand.warning.opacity(0.16))
+                    .frame(width: 40, height: 40)
+                Image(systemName: plan.icon)
                     .font(.system(size: 16, weight: .heavy))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(plan.ready ? Brand.success : Brand.warning)
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Will generate · \(kind)")
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("DOCUMENT AUTHORITY")
+                        .font(EType.micro)
+                        .tracking(0.6)
+                        .foregroundStyle(palette.textTertiary)
+                    Text(plan.ready ? "CURRENT" : "PENDING")
+                        .font(EType.micro)
+                        .foregroundStyle(plan.ready ? Brand.success : Brand.warning)
+                }
+                Text(plan.title)
                     .font(.system(size: 13, weight: .heavy)).tracking(0.4)
                     .foregroundStyle(palette.textPrimary)
-                Text(blurb)
+                Text(plan.detail)
                     .font(EType.caption)
                     .foregroundStyle(palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(plan.family)
+                    .font(EType.micro)
+                    .foregroundStyle(palette.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -6666,25 +8376,77 @@ struct ShipperPostLoad: View {
         .clipShape(RoundedRectangle(cornerRadius: Radius.lg))
     }
 
-    /// Resolves the EusoTicket kind based on current selections.
-    /// Crude oil / hazmat / petroleum / chemicals tankers and bulk-
-    /// liquid loads → Run Ticket (per-haul measurement). Everything
-    /// else → BOL. Haul Receipt is generated POST-POD by the carrier
-    /// — not chosen here.
-    private var eusoTicketKindForCurrentSelection: (kind: String, blurb: String, icon: String) {
-        let isTanker = [EquipmentChoice.tankerHazmat, .tankerPetro, .tankerLiquid, .tankerGas, .vesselTanker].contains(equipmentType)
-        let isHazmat = cargoType == .hazmat || cargoType == .petroleum || cargoType == .chemicals || cargoType == .gas
-        if isTanker || isHazmat {
+    private var jurisdictionRequiredDocuments: [String] {
+        var seen = Set<String>()
+        return (jurisdictionPolicy?.sections ?? [])
+            .flatMap(\.requiredDocuments)
+            .filter { document in
+                let normalized = document.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !normalized.isEmpty else { return false }
+                return seen.insert(normalized.lowercased()).inserted
+            }
+    }
+
+    private var transactionDocumentFamily: String {
+        let measurementNeeded = [
+            EquipmentChoice.tankerHazmat,
+            .tankerPetro,
+            .tankerLiquid,
+            .tankerGas,
+            .vesselTanker,
+            .vesselBulk,
+            .railHopper,
+        ].contains(equipmentType)
+        let movement: String
+        switch transportMode {
+        case .truck:
+            movement = "Road consignment and delivery records"
+        case .rail:
+            movement = "Rail waybill, interchange and delivery records"
+        case .vessel:
+            movement = "Ocean carriage, manifest and port records"
+        case .barge:
+            movement = "Inland-water carriage and terminal records"
+        }
+        return measurementNeeded
+            ? "\(movement) · quantity/measurement evidence may also be required"
+            : movement
+    }
+
+    private var transactionDocumentPlan: (
+        title: String,
+        detail: String,
+        family: String,
+        icon: String,
+        ready: Bool
+    ) {
+        let documents = jurisdictionRequiredDocuments
+        if jurisdictionPolicyReady {
+            if documents.isEmpty {
+                return (
+                    title: "Policy current · no document list resolved",
+                    detail: "The transaction ledger opens on posting. Documents are issued only by their actual workflow and counterparties.",
+                    family: transactionDocumentFamily,
+                    icon: "doc.badge.ellipsis",
+                    ready: true
+                )
+            }
+            let preview = documents.prefix(3).joined(separator: " · ")
+            let remainder = documents.count > 3 ? " · +\(documents.count - 3) more" : ""
             return (
-                kind: "Run Ticket",
-                blurb: "Per-haul measurement record. Driver + shipper view the same EusoTicket. Required for crude / hazmat / tanker.",
-                icon: "drop.triangle.fill"
+                title: "\(documents.count) current document requirement\(documents.count == 1 ? "" : "s")",
+                detail: preview + remainder,
+                family: transactionDocumentFamily,
+                icon: "checkmark.shield.fill",
+                ready: true
             )
         }
         return (
-            kind: "BOL · Bill of Lading",
-            blurb: "Standard bill of lading. Acts as the receipt + chain-of-custody record. Driver + shipper view the same EusoTicket.",
-            icon: "doc.richtext.fill"
+            title: "Resolve country policy before posting",
+            detail: "Required carriage, customs, dangerous-goods and evidence records remain unknown until the current policy receipt resolves.",
+            family: transactionDocumentFamily,
+            icon: "exclamationmark.shield",
+            ready: false
         )
     }
 
@@ -6701,7 +8463,7 @@ struct ShipperPostLoad: View {
                 routeReviewWarning(message: warning)
             }
             Divider().overlay(palette.borderFaint)
-            reviewRow(label: "Pickup",      value: hasPickupDate ? formatDate(pickupDate) : "Catalyst proposes")
+            reviewRow(label: "Pickup",      value: hasPickupDate ? formatDate(pickupDate) : "Open scheduling")
             Divider().overlay(palette.borderFaint)
             reviewRow(label: "Delivery ETA", value: deliveryReviewText)
 
@@ -6715,7 +8477,13 @@ struct ShipperPostLoad: View {
             reviewRow(label: "Quantity",       value: parseDouble(weightText).map { "\(formatQty($0)) \(weightUnit.rawValue)" } ?? "-")
 
             reviewSection("FREIGHT CHARGE")
-            reviewRow(label: "Posted rate",    value: parseDouble(rateText).map { dollars($0) } ?? "-", isHero: true)
+            reviewRow(
+                label: "Posted rate",
+                value: parseDouble(rateText).map { dollars($0, currency: currencyCode) } ?? "-",
+                isHero: true
+            )
+            Divider().overlay(palette.borderFaint)
+            reviewRow(label: "Pricing basis", value: selectedRateUnitLabel ?? "Not selected")
             if let cmp = rateComparison {
                 Divider().overlay(palette.borderFaint)
                 reviewRow(label: "Vs market",  value: vsMarketSummary(cmp))
@@ -6771,7 +8539,7 @@ struct ShipperPostLoad: View {
                         .font(.system(size: 15, weight: .heavy))
                         .foregroundStyle(portIntelligenceGateColor(gate))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(gate.replacingOccurrences(of: "_", with: " ").uppercased())
+                        Text((EusoDisplayText.token(gate) ?? "Gate status unavailable").uppercased())
                             .font(EType.bodyStrong)
                             .foregroundStyle(palette.textPrimary)
                         Text("\(assessment.preflight.counts.viable) viable · \(assessment.preflight.counts.conditional) conditional · \(assessment.preflight.counts.insufficientEvidence) unresolved · \(assessment.preflight.counts.blocked) blocked")
@@ -6801,7 +8569,7 @@ struct ShipperPostLoad: View {
             } else {
                 Text(portIntelligenceIsRequired
                      ? "No current assessment is bound to this draft."
-                     : "No assessment has been run for this truck lane.")
+                     : "No assessment has been run for this declared \(transportMode.displayName.lowercased()) lane.")
                     .font(EType.caption)
                     .foregroundStyle(palette.textSecondary)
             }
@@ -6861,11 +8629,13 @@ struct ShipperPostLoad: View {
     @ViewBuilder
     private var equipmentReviewCard: some View {
         switch equipmentType {
-        case .tankerHazmat, .tankerPetro, .tankerLiquid, .tankerGas, .vesselTanker:
+        case .tankerHazmat, .tankerPetro, .tankerLiquid, .tankerGas,
+             .railTankGas, .railTankLiquid,
+             .vesselTanker, .vesselLNG, .vesselISOTank:
             tankerReviewCard
-        case .reefer:
+        case .reefer, .railReeferBoxcar, .vesselReeferContainer:
             reeferReviewCard
-        case .flatbed, .stepDeck, .conestoga, .oversized:
+        case .flatbed, .stepDeck, .conestoga, .oversized, .lowboy, .hotShot:
             flatbedReviewCard
         default:
             EmptyView()
@@ -6938,7 +8708,7 @@ struct ShipperPostLoad: View {
                 reviewSection("ESANG · RATE VS MARKET")
                 if cmp.comparable {
                     // Full verdict — server confirmed comparable.
-                    reviewRow(label: "Position",   value: (cmp.position ?? "").replacingOccurrences(of: "_", with: " "))
+                    reviewRow(label: "Position",   value: EusoDisplayText.token(cmp.position) ?? "Position unavailable")
                     Divider().overlay(palette.borderFaint)
                     reviewRow(label: "Your rate",  value: perUnitSubtitle(cmp).isEmpty
                                 ? formatPerUnit(cmp.normValue ?? cmp.yourRPM, unit: cmp.canonicalUnit, currency: cmp.currency)
@@ -6975,7 +8745,7 @@ struct ShipperPostLoad: View {
             default:                   return "Reference only · n=\(cmp.sampleSize)"
             }
         }
-        let pos = (cmp.position ?? "").replacingOccurrences(of: "_", with: " ")
+        let pos = EusoDisplayText.token(cmp.position) ?? "Position unavailable"
         if let pct = cmp.percentile { return "\(pos) · \(pct)th pct" }
         return pos
     }
@@ -7007,8 +8777,8 @@ struct ShipperPostLoad: View {
 
     private var distanceReviewText: String {
         guard let m = routeDistanceMeters, m > 0 else {
-            if routingError != nil { return "Route unavailable" }
-            return "-"
+            if routingError != nil { return "Endpoint verification needed" }
+            return endpointsResolved ? "Resolves after posting" : "-"
         }
         return String(format: "%.0f mi", Double(m) / 1609.34)
     }
@@ -7017,9 +8787,9 @@ struct ShipperPostLoad: View {
         if let eta = computedDeliveryETA {
             return deliveryETAFormatter.string(from: eta)
         }
-        if routingError != nil { return "Pending route" }
-        if hasPickupDate { return "-" }
-        return "Catalyst proposes"
+        if routingError != nil { return "Endpoint verification needed" }
+        if hasPickupDate { return endpointsResolved ? "Resolves after posting" : "-" }
+        return "Pending pickup window and exact route"
     }
 
     private var routeReviewWarningText: String? {
@@ -7048,7 +8818,8 @@ struct ShipperPostLoad: View {
         let lo = reeferTempLowText.trimmingCharacters(in: .whitespaces)
         let hi = reeferTempHighText.trimmingCharacters(in: .whitespaces)
         if lo.isEmpty && hi.isEmpty { return "-" }
-        return "\(lo.isEmpty ? "-" : lo)°F – \(hi.isEmpty ? "-" : hi)°F"
+        let unit = reeferTemperatureUnit.isEmpty ? "?" : reeferTemperatureUnit
+        return "\(lo.isEmpty ? "-" : lo)°\(unit) – \(hi.isEmpty ? "-" : hi)°\(unit)"
     }
 
     private var flatbedGearText: String {
@@ -7065,7 +8836,7 @@ struct ShipperPostLoad: View {
         let w = oversizeWidthText.trimmingCharacters(in: .whitespaces)
         let h = oversizeHeightText.trimmingCharacters(in: .whitespaces)
         if l.isEmpty && w.isEmpty && h.isEmpty { return "-" }
-        return "L \(l.isEmpty ? "-" : l) · W \(w.isEmpty ? "-" : w) · H \(h.isEmpty ? "-" : h) ft"
+        return "L \(l.isEmpty ? "-" : l) · W \(w.isEmpty ? "-" : w) · H \(h.isEmpty ? "-" : h) \(oversizeDimensionUnit.rawValue)"
     }
 
     private func hoseLabel(_ raw: String) -> String {
@@ -7103,7 +8874,6 @@ struct ShipperPostLoad: View {
     // MARK: - Banners
 
     private func successBanner(_ ack: ShipperAPI.PostLoadAck) -> some View {
-        let kind = eusoTicketKindForCurrentSelection.kind
         return HStack(alignment: .top, spacing: 8) {
             // Bespoke brand-disc check (zero SF Symbols).
             ZStack {
@@ -7114,17 +8884,23 @@ struct ShipperPostLoad: View {
             }
             .frame(width: 16, height: 16)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Load posted · \(kind) generated")
+                Text("Load posted · transaction ledger opened")
                     .font(EType.bodyStrong)
                     .foregroundStyle(palette.textPrimary)
                 Text(loadNumberSubtitle(ack))
                     .font(EType.caption)
                     .foregroundStyle(palette.textSecondary)
                     .lineLimit(2)
-                Text("Driver views the same EusoTicket from their Loads tab.")
+                Text("Carriage documents remain pending until the governing workflow, current country policy and responsible counterparties issue them.")
                     .font(EType.caption)
                     .foregroundStyle(palette.textTertiary)
-                    .lineLimit(2)
+                    .lineLimit(3)
+                Text(routePlanningTruth(ack))
+                    .font(EType.caption)
+                    .foregroundStyle(ack.routePlanning?.operational == true
+                                     ? Brand.success
+                                     : Brand.warning)
+                    .lineLimit(3)
             }
             Spacer(minLength: 0)
             Button { withAnimation { lastSuccess = nil } } label: {
@@ -7147,6 +8923,27 @@ struct ShipperPostLoad: View {
         let trimmed = ack.loadNumber.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { return "Bids will land in your Bids inbox." }
         return "\(trimmed) · bids will land in your Bids inbox."
+    }
+
+    private func routePlanningTruth(_ ack: ShipperAPI.PostLoadAck) -> String {
+        guard let planning = ack.routePlanning else {
+            return "Canonical route status was not returned by this deployment."
+        }
+        if planning.persisted, planning.operational {
+            return "Canonical \(transportMode.displayName) route ready · \(EusoDisplayText.token(planning.state) ?? "state unavailable")."
+        }
+        return planning.blockers.first?.message
+            ?? "Load posted; canonical route remains \(EusoDisplayText.token(planning.state) ?? "state unavailable")."
+    }
+
+    private func postingCelebrationSubline(_ ack: ShipperAPI.PostLoadAck) -> String {
+        guard let planning = ack.routePlanning else {
+            return "Transaction ledger opened · route status unavailable"
+        }
+        if planning.persisted, planning.operational {
+            return "Transaction ledger opened · canonical \(transportMode.displayName) route ready"
+        }
+        return "Transaction ledger opened · canonical route \(EusoDisplayText.token(planning.state) ?? "state unavailable")"
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -7311,6 +9108,29 @@ struct ShipperPostLoad: View {
 
     private var ctaText: String {
         if case .success = store.phase, step == .review { return "Post another" }
+        if step == .equipment, selectedIndustryWorkflow == nil {
+            return "Choose industry workflow"
+        }
+        if step == .equipment, !reeferContractReady {
+            return "Complete temperature contract"
+        }
+        if step == .equipment, !industryFactsReady {
+            return "Complete operating facts"
+        }
+        if (step == .pricing || step == .review), truckDetentionBlockReason != nil {
+            return "Complete detention terms"
+        }
+        if step == .pricing || step == .review {
+            if currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Choose transaction currency"
+            }
+            if selectedRateUnitLabel == nil {
+                return "Choose pricing basis"
+            }
+            if rateIsWorldscalePct, (parseDouble(worldscaleFlatText) ?? 0) <= 0 {
+                return "Enter WS-100 lane flat"
+            }
+        }
         if step == .review {
             if isSubmitting { return "Posting…" }
             // Name the gate that is stopping the post instead of showing a
@@ -7324,7 +9144,12 @@ struct ShipperPostLoad: View {
             return "Post this load"
         }
         guard let next = step.next else { return "Continue" }
-        return "Continue · Step \(next.rawValue) of \(PostLoadStep.allCases.count) →"
+        return "Continue · Step \(next.displayNumber) of \(PostLoadStep.allCases.count) →"
+    }
+
+    private var truckDetentionBlockReason: String? {
+        guard transportMode == .truck else { return nil }
+        return truckDetentionTermsDraft.validationMessage
     }
 
     private var canAdvance: Bool {
@@ -7360,13 +9185,15 @@ struct ShipperPostLoad: View {
             // truck limit. Mirror the same `transportMode == .truck`
             // gate already on overweightComplianceCard so the
             // visible UI + the gating logic agree.
-            if transportMode == .truck {
+            if laneUsesUSRoadRules {
                 let wLbs = parseWeightLbs(weightText, unit: weightUnit)
                 if wLbs > 0 {
-                    let oState = originStateCode ?? Self.stateFromLane(origin)
-                    let dState = destStateCode ?? Self.stateFromLane(destination)
-                    let oLimit = Self.stateWeightLimit(oState)
-                    let dLimit = Self.stateWeightLimit(dState)
+                    let oState = originISOCode == "US"
+                        ? (originStateCode ?? Self.stateFromLane(origin)) : ""
+                    let dState = destinationISOCode == "US"
+                        ? (destStateCode ?? Self.stateFromLane(destination)) : ""
+                    let oLimit = oState.isEmpty ? 0 : Self.stateWeightLimit(oState)
+                    let dLimit = dState.isEmpty ? 0 : Self.stateWeightLimit(dState)
                     let oOver  = !oState.isEmpty && wLbs > Double(oLimit)
                     let dOver  = !dState.isEmpty && wLbs > Double(dLimit)
                     let permitsOK = oversizePermits && (permitType == .overweightOnly || permitType == .superload || permitType == .annualOversize || permitType == .tripPermit)
@@ -7382,9 +9209,14 @@ struct ShipperPostLoad: View {
             // -30/+80°F standard envelope means "specialty unit / dry ice /
             // LN2", not an invalid load). Surfaced as a warning on the reefer
             // sub-form; never blocks Continue.
-            return true
+            return selectedIndustryWorkflow != nil
+                && industryFactsReady
+                && reeferContractReady
         case .pricing:
             return laneReadyForPosting
+                && hasValidCommercialBasis
+                && (!rateIsWorldscalePct || (parseDouble(worldscaleFlatText) ?? 0) > 0)
+                && truckDetentionBlockReason == nil
         case .review:
             // 2026-08-07 — a load cannot post without the poster's cargo
             // classification. The button stays dark and `ctaText` says
@@ -7392,6 +9224,11 @@ struct ShipperPostLoad: View {
             return laneReadyForPosting
                 && portIntelligenceAllowsPosting
                 && cargoClassificationBlockReason == nil
+                && hasValidCommercialBasis
+                && (!rateIsWorldscalePct || (parseDouble(worldscaleFlatText) ?? 0) > 0)
+                && industryAssessmentReady
+                && jurisdictionPolicyReady
+                && truckDetentionBlockReason == nil
         }
     }
 
@@ -7404,6 +9241,13 @@ struct ShipperPostLoad: View {
                 return
             }
             Task { await submit() }
+        } else if step == .pricing, let next = step.next {
+            Task {
+                await prepareCommitAuthorityForReview()
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                    step = next
+                }
+            }
         } else if let next = step.next {
             withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
                 step = next
@@ -7415,15 +9259,13 @@ struct ShipperPostLoad: View {
 
     private var isSubmitting: Bool {
         if case .submitting = store.phase { return true }
-        return false
+        return isAssessingIndustry || isResolvingJurisdictionPolicy
     }
 
     private func submit() async {
         guard laneReadyForPosting else {
             if routingError == nil {
-                routingError = transportMode == .truck
-                    ? "A verified truck route is required before this load can be posted."
-                    : "Both endpoints must be verified before this load can be posted."
+                routingError = "Both declared endpoints must be verified before this load can be posted."
             }
             return
         }
@@ -7433,6 +9275,18 @@ struct ShipperPostLoad: View {
                 : "Resolve the current Port Intelligence result before posting this load."
             return
         }
+        guard hasValidCommercialBasis else {
+            store.reportSubmissionRefusal(
+                "Choose the negotiated three-letter currency and a pricing basis supported by this mode."
+            )
+            return
+        }
+        if rateIsWorldscalePct, (parseDouble(worldscaleFlatText) ?? 0) <= 0 {
+            store.reportSubmissionRefusal(
+                "Worldscale pricing requires the exact published WS-100 flat for this lane."
+            )
+            return
+        }
         // 2026-08-07 — final classification gate. Re-mirror first so a field
         // edited in the same run loop as the tap is included, then refuse
         // with the exact missing inputs rather than posting a guess.
@@ -7440,6 +9294,61 @@ struct ShipperPostLoad: View {
         if let reason = cargoClassificationBlockReason {
             store.reportSubmissionRefusal(reason)
             return
+        }
+        guard reeferContractReady else {
+            store.reportSubmissionRefusal(
+                "Complete the exact contract temperature range and declare Celsius or Fahrenheit."
+            )
+            return
+        }
+        // Review receipts are never trusted as a stale UI cache. Re-assess the
+        // exact workflow facts and independently resolve current country policy
+        // at the commit boundary, then send only their immutable expectations.
+        isAssessingIndustry = true
+        industryAssessmentError = nil
+        do {
+            try await refreshIndustryAssessment(requireReviewAcknowledgement: true)
+        } catch {
+            industryAssessmentError = (error as? EusoTripAPIError)?.errorDescription
+                ?? error.localizedDescription
+            isAssessingIndustry = false
+            store.reportSubmissionRefusal(industryAssessmentError ?? "Industry assessment is not ready.")
+            return
+        }
+        isAssessingIndustry = false
+
+        isResolvingJurisdictionPolicy = true
+        jurisdictionPolicyError = nil
+        do {
+            try await refreshJurisdictionPolicy()
+        } catch {
+            jurisdictionPolicyError = (error as? EusoTripAPIError)?.errorDescription
+                ?? error.localizedDescription
+            isResolvingJurisdictionPolicy = false
+            store.reportSubmissionRefusal(jurisdictionPolicyError ?? "Country policy is not ready.")
+            return
+        }
+        isResolvingJurisdictionPolicy = false
+        guard let policyExpectation = jurisdictionPolicy?.commitExpectation,
+              let industryAssessmentId,
+              let selectedIndustrySector,
+              let selectedIndustryWorkflow else {
+            store.reportSubmissionRefusal(
+                "The posting authority receipts are incomplete. Refresh them before posting."
+            )
+            return
+        }
+        let truckDetentionTerms: TruckDetentionNegotiatedTerms?
+        if transportMode == .truck {
+            guard let terms = truckDetentionTermsDraft.negotiatedTerms else {
+                store.reportSubmissionRefusal(
+                    truckDetentionBlockReason ?? "Complete the truck detention terms before posting."
+                )
+                return
+            }
+            truckDetentionTerms = terms
+        } else {
+            truckDetentionTerms = nil
         }
         let pickupISO = hasPickupDate ? isoDate(pickupDate) : nil
         let quantity  = parseDouble(weightText)
@@ -7498,6 +9407,7 @@ struct ShipperPostLoad: View {
             classification: cargoAttestation,
             classificationContext: cargoClassificationContext,
             rate: rateForWire,
+            currency: currencyCode.uppercased(),
             weight: weight,
             weightUnit: massUnit,
             quantity: quantity,
@@ -7510,7 +9420,14 @@ struct ShipperPostLoad: View {
             destLng: destLng,
             originCountry: originCountryCode.uppercased(),
             destinationCountry: destinationCountryCode.uppercased(),
+            jurisdictionPolicyExpectation: policyExpectation,
+            tempMin: usesReeferContract ? parseDouble(reeferTempLowText) : nil,
+            tempMax: usesReeferContract ? parseDouble(reeferTempHighText) : nil,
+            tempUnit: usesReeferContract ? reeferTemperatureUnit : nil,
+            preCoolRequired: usesReeferContract ? preCoolRequired : nil,
+            continuousMonitoring: usesReeferContract ? continuousMode : nil,
             transportMode: transportMode,
+            truckDetentionTerms: truckDetentionTerms,
             // F-ANIMATION root-cause fix (2026-06-14): the server schema is
             // `multiVehicleCount: z.number().int().min(1).max(999).optional()`
             // (shippers.ts:106). The vessel estimator returns vehicleCount == 0
@@ -7531,7 +9448,12 @@ struct ShipperPostLoad: View {
             rateUnit: rateUnitWireValue,
             equipmentType: equipmentType.rawValue,
             portIntelligenceAssessmentId: currentAssessment?.publicId,
-            portIntelligenceAcknowledged: portIntelligenceAcknowledged
+            portIntelligenceAcknowledged: portIntelligenceAcknowledged,
+            vertical: selectedIndustryWorkflow.workflowId,
+            verticalData: submittedIndustryFacts.isEmpty ? nil : submittedIndustryFacts,
+            industrySectorId: selectedIndustrySector.sectorId,
+            industryVerticalAssessmentId: industryAssessmentId,
+            industryVerticalReviewAcknowledged: industryReviewAcknowledged
         )
         if case .success(let ack) = store.phase {
             self.lastSuccess = ack
@@ -7579,12 +9501,12 @@ struct ShipperPostLoad: View {
         // endorsement" on a vessel / rail / barge post.
         switch transportMode {
         case .truck:
-            // Min safety score is always serialized so the catalyst knows
-            // the gate; endorsements only when the shipper selected some.
-            lines.append("Min Safety Score: \(Int(catalystMinSafetyScore))")
-            if !catalystEndorsements.isEmpty {
-                let sorted = catalystEndorsements.sorted()
-                lines.append("Required Endorsements: \(sorted.joined(separator: ", "))")
+            if laneUsesUSRoadRules {
+                lines.append("Min Safety Score: \(Int(catalystMinSafetyScore))")
+                if !catalystEndorsements.isEmpty {
+                    let sorted = catalystEndorsements.sorted()
+                    lines.append("Required Endorsements: \(sorted.joined(separator: ", "))")
+                }
             }
         case .vessel:
             if !catalystVesselRequirements.isEmpty {
@@ -7592,12 +9514,12 @@ struct ShipperPostLoad: View {
                 lines.append("Required Vessel Certs: \(sorted.joined(separator: ", "))")
             }
         case .rail:
-            if !catalystRailRequirements.isEmpty {
+            if laneUsesUSRailRules, !catalystRailRequirements.isEmpty {
                 let sorted = catalystRailRequirements.sorted()
                 lines.append("Required Rail Compliance: \(sorted.joined(separator: ", "))")
             }
         case .barge:
-            if !catalystBargeRequirements.isEmpty {
+            if laneUsesUSInlandRules, !catalystBargeRequirements.isEmpty {
                 let sorted = catalystBargeRequirements.sorted()
                 lines.append("Required Barge/USCG Compliance: \(sorted.joined(separator: ", "))")
             }
@@ -7607,7 +9529,8 @@ struct ShipperPostLoad: View {
         // server `shippers.create` input carries transport_mode
         // natively (migration 0307 + tRPC input extension).
         lines.append("Mode: \(transportMode.displayName)")
-        lines.append("Rate basis: \(transportMode.nativeRateUnit)")
+        lines.append("Rate basis: \(selectedRateUnitLabel ?? selectedRateUnit)")
+        lines.append("Transaction currency: \(currencyCode.uppercased())")
         lines.append("Equipment: \(equipmentType.label)")
         if !weightText.isEmpty {
             lines.append("Quantity: \(weightText) \(weightUnit.rawValue) (\(weightUnit.longLabel))")
@@ -7640,15 +9563,19 @@ struct ShipperPostLoad: View {
             if !packingGroup.isEmpty { lines.append("Packing group: \(packingGroup)") }
         }
         switch equipmentType {
-        case .tankerHazmat, .tankerPetro, .tankerLiquid, .tankerGas, .vesselTanker:
+        case .tankerHazmat, .tankerPetro, .tankerLiquid, .tankerGas,
+             .railTankGas, .railTankLiquid,
+             .vesselTanker, .vesselLNG, .vesselISOTank:
             if !tankerHoseSpec.isEmpty { lines.append("Tanker hose: \(tankerHoseSpec)") }
             if !tankerFitting.isEmpty  { lines.append("Tanker fitting: \(tankerFitting)") }
-        case .reefer:
+        case .reefer, .railReeferBoxcar, .vesselReeferContainer:
             if !reeferTempLowText.isEmpty || !reeferTempHighText.isEmpty {
-                lines.append("Reefer temp: \(reeferTempLowText)–\(reeferTempHighText)°F")
+                lines.append(
+                    "Reefer temp: \(reeferTempLowText)–\(reeferTempHighText)°\(reeferTemperatureUnit)"
+                )
             }
             lines.append("Pre-cool: \(preCoolRequired ? "yes" : "no") · Continuous: \(continuousMode ? "yes" : "no")")
-        case .flatbed, .stepDeck, .conestoga, .oversized:
+        case .flatbed, .stepDeck, .conestoga, .oversized, .lowboy, .hotShot:
             var gear: [String] = []
             if flatbedStraps          { gear.append("straps") }
             if flatbedTarps           { gear.append("tarps") }
@@ -7656,10 +9583,10 @@ struct ShipperPostLoad: View {
             if flatbedEdgeProtectors  { gear.append("edge protectors") }
             if !gear.isEmpty { lines.append("Securing: \(gear.joined(separator: ", "))") }
             if !oversizeLengthText.isEmpty || !oversizeWidthText.isEmpty || !oversizeHeightText.isEmpty {
-                lines.append("Dimensions: L=\(oversizeLengthText) W=\(oversizeWidthText) H=\(oversizeHeightText) ft")
+                lines.append("Dimensions: L=\(oversizeLengthText) W=\(oversizeWidthText) H=\(oversizeHeightText) \(oversizeDimensionUnit.rawValue)")
             }
             if oversizePermits {
-                lines.append("Permits required: \(permitType.label) · \(permitType.hint)")
+                lines.append("Permits required: \(permitType.label) · \(permitTypeHint)")
             }
         default:
             break
@@ -7672,8 +9599,8 @@ struct ShipperPostLoad: View {
         destination = ""
         originLat = nil; originLng = nil
         destLat   = nil; destLng   = nil
-        originCountryCode = "US"
-        destinationCountryCode = "US"
+        originCountryCode = ""
+        destinationCountryCode = ""
         cargoType = .general
         equipmentType = .dryVan
         hasPickupDate = false
@@ -7681,6 +9608,9 @@ struct ShipperPostLoad: View {
         weightText = ""
         weightUnit = .pounds
         rateText = ""
+        currencyCode = ""
+        selectedRateUnit = ""
+        worldscaleFlatText = ""
         notes = ""
         unNumber = ""
         hazmatClass = ""
@@ -7693,6 +9623,7 @@ struct ShipperPostLoad: View {
         tankerFitting = ""
         reeferTempLowText = ""
         reeferTempHighText = ""
+        reeferTemperatureUnit = ""
         preCoolRequired = false
         continuousMode = true
         flatbedStraps = false
@@ -7702,10 +9633,29 @@ struct ShipperPostLoad: View {
         oversizeLengthText = ""
         oversizeWidthText = ""
         oversizeHeightText = ""
+        oversizeDimensionUnit = .meters
         oversizePermits = false
         permitType = .none
+        truckDetentionTermsDraft = TruckDetentionTermsDraft()
         ergMatch = nil
         ergLookupError = nil
+        showCommoditySearchSheet = false
+        commoditySearchQuery = ""
+        commoditySearchHits = []
+        commodityMatch = nil
+        commodityLookupError = nil
+        commodityLookupUnavailableReason = nil
+        commoditySearchTask?.cancel()
+        commoditySearchTask = nil
+        commodityResponseContractVerified = false
+        isSearchingCommodity = false
+        selectedIndustrySectorId = ""
+        selectedIndustryWorkflowId = ""
+        industryTextFacts = [:]
+        industryNumberFacts = [:]
+        industryBooleanFacts = [:]
+        determinedIndustryBooleanFacts = []
+        invalidateCommitAuthority()
         rateComparison = nil
         routeDistanceMeters = nil
         routeDurationSeconds = nil
@@ -7738,10 +9688,9 @@ struct ShipperPostLoad: View {
     }
 
     private func isoDate(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        f.timeZone = TimeZone(secondsFromGMT: 0)
-        return f.string(from: date)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
     }
 
     /// Formats a quantity value — integer for whole numbers (so
@@ -7759,21 +9708,21 @@ struct ShipperPostLoad: View {
         return f.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
-    /// Currency-aware symbol so a MX/CA benchmark labels honestly. The
-    /// USD/CAD/MXN dollar glyphs collide ('$'), so disambiguate CAD→'CA$'
-    /// and MXN→'MX$' (matching web); everything else stays '$'.
+    /// Currency prefix that never implies USD for a different ISO code.
     private func currencyPrefix(_ c: String) -> String {
         switch c.uppercased() {
+        case "USD": return "$"
         case "CAD": return "CA$"
         case "MXN": return "MX$"
-        default:    return "$"
+        case "": return ""
+        default: return "\(c.uppercased()) "
         }
     }
 
     /// Currency-aware whole-dollar headline. Defaults to USD for the
     /// existing call sites; the rate-vs-market card passes cmp.currency
     /// so a MX/CA lane reads 'MX$1,200' / 'CA$1,200' instead of '$1,200'.
-    private func dollars(_ value: Double, currency: String = "USD") -> String {
+    private func dollars(_ value: Double, currency: String) -> String {
         let prefix = currencyPrefix(currency)
         let f = NumberFormatter()
         f.numberStyle = .decimal
@@ -7791,41 +9740,16 @@ extension Notification.Name {
 
 // MARK: - Mode → Cargo compatibility
 //
-// File-local extension that documents which cargo types a given
-// transport mode accepts in this wizard. Single source of truth used
-// by the cargo-chip filter (Step 2) and the mode-flip auto-snap.
-// Truck accepts everything; rail can't carry oversized in the same
-// sense as truck (heavy-haul oversize is a specialty surface); etc.
-//
-// Founder firing 2026-05-18: the cargo picker was rendering all 8
-// cargo types regardless of mode. Now rail/vessel/barge prune to
-// the cargos those modes practically serve.
+// Product visibility is not a client capability claim. All canonical cargo
+// classes remain available for every mode so a shipper can describe the real
+// product; exact equipment, industry, jurisdiction, route, and provider
+// policy then decide whether the move is ready or must fail closed.
 
 extension TransportMode {
-    /// Cargo types this mode actually serves. The wizard filters
-    /// the chip strip by this set; the mode-flip auto-snap uses it
-    /// to decide whether to also reset the cargoType to `.general`.
+    /// Cargo classes the mode picker keeps visible. A mode change never
+    /// silently rewrites a specific product to General.
     var acceptedCargoTypes: Set<ShipperAPI.CargoType> {
-        switch self {
-        case .truck:
-            // Truck does everything — historical default.
-            return Set(ShipperAPI.CargoType.allCases)
-        case .rail:
-            // Rail moves all eight categories at scale (bulk + intermodal
-            // + tank cars + autoracks + flatcars). Even oversized has a
-            // rail equivalent (centerbeam / depressed-center flatcars).
-            return Set(ShipperAPI.CargoType.allCases)
-        case .vessel:
-            // Vessel: container, bulk, tanker, RoRo cover everything
-            // except the truck-shaped "oversized" category which on
-            // vessel becomes RoRo or break-bulk under General.
-            return [.general, .hazmat, .refrigerated, .liquid, .gas, .chemicals, .petroleum]
-        case .barge:
-            // Inland barge: bulk + tank + dry cargo. No reefer, no
-            // gas (gas barges exist but aren't on EusoTrip's barge
-            // shipper flow yet), no oversized.
-            return [.general, .hazmat, .liquid, .chemicals, .petroleum]
-        }
+        Set(ShipperAPI.CargoType.allCases)
     }
 
     func acceptsCargo(_ cargo: ShipperAPI.CargoType) -> Bool {
@@ -7858,6 +9782,13 @@ fileprivate extension ShipperPostLoad.EquipmentChoice {
         case .oversized:             return .oversized
         case .lowboy:                return .lowboy
         case .hotShot:               return .hotShot
+        case .livestockCattlePot:    return .livestockCattlePot
+        case .autoCarrier:           return .autoCarrier
+        case .pneumaticTank:         return .pneumaticTank
+        case .endDump:               return .endDump
+        case .waterTank:             return .waterTank
+        case .logTrailer:            return .logTrailer
+        case .curtainSide:           return .curtainSide
         case .railTOFC:              return .railTOFC
         case .railCOFC:              return .railCOFC
         case .railIntermodal:        return .railIntermodal
@@ -7892,6 +9823,15 @@ fileprivate extension ShipperAPI.CargoType {
         case .gas:          return .gas
         case .chemicals:    return .chemicals
         case .petroleum:    return .petroleum
+        case .livestock:    return .livestock
+        case .vehicles:     return .vehicles
+        case .timber:       return .timber
+        case .grain:        return .grain
+        case .dryBulk:      return .dryBulk
+        case .foodGrade:    return .foodGrade
+        case .water:        return .water
+        case .intermodal:   return .intermodal
+        case .cryogenic:    return .cryogenic
         }
     }
 
@@ -7904,9 +9844,10 @@ fileprivate extension ShipperAPI.CargoType {
     /// liquids carry a UN number.
     var isHazmatFlavored: Bool {
         switch self {
-        case .hazmat, .petroleum, .chemicals, .gas, .liquid:
+        case .hazmat, .petroleum, .chemicals, .gas, .liquid, .cryogenic:
             return true
-        case .general, .refrigerated, .oversized:
+        case .general, .refrigerated, .oversized, .livestock, .vehicles,
+             .timber, .grain, .dryBulk, .foodGrade, .water, .intermodal:
             return false
         }
     }
@@ -7984,6 +9925,47 @@ fileprivate extension ShipperAPI.CargoType {
         case (.oversized, .vessel): return .vesselRoRo
         case (.oversized, .barge):  return .vesselBulk
 
+        // Product-native equipment
+        case (.livestock, .truck):  return .livestockCattlePot
+        case (.livestock, .rail):   return .railBoxcar
+        case (.livestock, .vessel): return .vesselRoRo
+        case (.livestock, .barge):  return .vesselBulk
+
+        case (.vehicles, .truck):  return .autoCarrier
+        case (.vehicles, .rail):   return .railAutoRack
+        case (.vehicles, .vessel): return .vesselRoRo
+        case (.vehicles, .barge):  return .vesselRoRo
+
+        case (.timber, .truck):  return .logTrailer
+        case (.timber, .rail):   return .railCenterbeam
+        case (.timber, .vessel): return .vesselBulk
+        case (.timber, .barge):  return .vesselBulk
+
+        case (.grain, .truck), (.dryBulk, .truck):   return .pneumaticTank
+        case (.grain, .rail), (.dryBulk, .rail):     return .railHopper
+        case (.grain, .vessel), (.dryBulk, .vessel): return .vesselBulk
+        case (.grain, .barge), (.dryBulk, .barge):   return .vesselBulk
+
+        case (.foodGrade, .truck):  return .tankerLiquid
+        case (.foodGrade, .rail):   return .railTankLiquid
+        case (.foodGrade, .vessel): return .vesselISOTank
+        case (.foodGrade, .barge):  return .vesselTanker
+
+        case (.water, .truck):  return .waterTank
+        case (.water, .rail):   return .railTankLiquid
+        case (.water, .vessel): return .vesselTanker
+        case (.water, .barge):  return .vesselTanker
+
+        case (.intermodal, .truck):  return .container
+        case (.intermodal, .rail):   return .railIntermodal
+        case (.intermodal, .vessel): return .vesselContainer
+        case (.intermodal, .barge):  return .vesselContainer
+
+        case (.cryogenic, .truck):  return .tankerGas
+        case (.cryogenic, .rail):   return .railTankGas
+        case (.cryogenic, .vessel): return .vesselLNG
+        case (.cryogenic, .barge):  return .vesselLNG
+
         // General
         case (.general, .truck):  return .dryVan
         case (.general, .rail):   return .railBoxcar
@@ -8041,8 +10023,70 @@ fileprivate extension ShipperAPI.CargoType {
         case (.oversized, .barge):
             return [.vesselBulk]
 
+        case (.livestock, .truck):
+            return [.livestockCattlePot]
+        case (.livestock, .rail):
+            return [.railBoxcar]
+        case (.livestock, .vessel):
+            return [.vesselRoRo, .vesselBulk]
+        case (.livestock, .barge):
+            return [.vesselBulk]
+
+        case (.vehicles, .truck):
+            return [.autoCarrier, .container, .flatbed]
+        case (.vehicles, .rail):
+            return [.railAutoRack, .railIntermodal, .railFlatcar]
+        case (.vehicles, .vessel), (.vehicles, .barge):
+            return [.vesselRoRo, .vesselContainer]
+
+        case (.timber, .truck):
+            return [.logTrailer, .flatbed, .stepDeck]
+        case (.timber, .rail):
+            return [.railCenterbeam, .railGondola, .railFlatcar]
+        case (.timber, .vessel), (.timber, .barge):
+            return [.vesselBulk]
+
+        case (.grain, .truck), (.dryBulk, .truck):
+            return [.pneumaticTank, .endDump]
+        case (.grain, .rail), (.dryBulk, .rail):
+            return [.railHopper, .railGondola]
+        case (.grain, .vessel), (.dryBulk, .vessel),
+             (.grain, .barge), (.dryBulk, .barge):
+            return [.vesselBulk]
+
+        case (.foodGrade, .truck):
+            return [.tankerLiquid, .reefer, .dryVan]
+        case (.foodGrade, .rail):
+            return [.railTankLiquid, .railReeferBoxcar, .railBoxcar]
+        case (.foodGrade, .vessel):
+            return [.vesselISOTank, .vesselReeferContainer, .vesselContainer, .vesselTanker]
+        case (.foodGrade, .barge):
+            return [.vesselTanker, .vesselISOTank]
+
+        case (.water, .truck):
+            return [.waterTank, .tankerLiquid]
+        case (.water, .rail):
+            return [.railTankLiquid]
+        case (.water, .vessel), (.water, .barge):
+            return [.vesselTanker, .vesselISOTank]
+
+        case (.intermodal, .truck):
+            return [.container, .powerOnly]
+        case (.intermodal, .rail):
+            return [.railIntermodal, .railCOFC, .railTOFC]
+        case (.intermodal, .vessel), (.intermodal, .barge):
+            return [.vesselContainer]
+
+        case (.cryogenic, .truck):
+            return [.tankerGas, .tankerHazmat]
+        case (.cryogenic, .rail):
+            return [.railTankGas]
+        case (.cryogenic, .vessel), (.cryogenic, .barge):
+            return [.vesselLNG]
+
         case (.general, .truck):
-            return [.dryVan, .reefer, .flatbed, .stepDeck, .conestoga, .container, .powerOnly, .hotShot]
+            return [.dryVan, .reefer, .flatbed, .stepDeck, .conestoga,
+                    .container, .powerOnly, .hotShot, .curtainSide]
         case (.general, .rail):
             return [.railBoxcar, .railTOFC, .railCOFC, .railIntermodal, .railGondola, .railCenterbeam, .railHopper, .railAutoRack, .railFlatcar]
         case (.general, .vessel):
@@ -8071,11 +10115,22 @@ fileprivate extension ShipperPostLoad.EquipmentChoice {
             return currentCargo == .gas ? nil : .gas
         case .oversized:
             return currentCargo == .oversized ? nil : .oversized
-        case .dryVan, .flatbed, .stepDeck, .conestoga, .container,
-             .powerOnly, .lowboy, .hotShot,
-             .railTOFC, .railCOFC, .railIntermodal,
-             .railBoxcar, .railReeferBoxcar, .railHopper,
-             .railCenterbeam, .railGondola, .railAutoRack, .railFlatcar,
+        case .livestockCattlePot:
+            return currentCargo == .livestock ? nil : .livestock
+        case .autoCarrier, .railAutoRack:
+            return currentCargo == .vehicles ? nil : .vehicles
+        case .logTrailer, .railCenterbeam:
+            return currentCargo == .timber ? nil : .timber
+        case .pneumaticTank, .endDump, .railHopper:
+            return currentCargo == .grain || currentCargo == .dryBulk ? nil : .dryBulk
+        case .waterTank:
+            return currentCargo == .water ? nil : .water
+        case .container, .railIntermodal, .railCOFC, .railTOFC:
+            return currentCargo == .intermodal ? nil : .intermodal
+        case .dryVan, .flatbed, .stepDeck, .conestoga,
+             .powerOnly, .lowboy, .hotShot, .curtainSide,
+             .railBoxcar, .railReeferBoxcar,
+             .railGondola, .railFlatcar,
              .vesselContainer, .vesselBulk, .vesselTanker,
              .vesselRoRo, .vesselLNG, .vesselReeferContainer, .vesselISOTank:
             return nil // any cargo type can ride
@@ -8244,8 +10299,8 @@ private struct PostLoadDraftsEntryBody: View {
             VStack(alignment: .leading, spacing: 4) {
                 row(label: "ORIGIN", value: s.origin.isEmpty ? "-" : s.origin)
                 row(label: "DESTINATION", value: s.destination.isEmpty ? "-" : s.destination)
-                row(label: "CARGO", value: s.cargoTypeRaw.replacingOccurrences(of: "_", with: " ").capitalized)
-                row(label: "EQUIPMENT", value: s.equipmentTypeRaw.replacingOccurrences(of: "_", with: " ").capitalized)
+                row(label: "CARGO", value: EusoDisplayText.cargoType(s.cargoTypeRaw) ?? EusoDisplayText.token(s.cargoTypeRaw) ?? "Cargo type unavailable")
+                row(label: "EQUIPMENT", value: EusoDisplayText.equipmentType(s.equipmentTypeRaw) ?? EusoDisplayText.token(s.equipmentTypeRaw) ?? "Equipment unavailable")
                 row(label: "SAVED", value: savedAtLabel(s.savedAt))
             }
             Button(action: onResume) {
