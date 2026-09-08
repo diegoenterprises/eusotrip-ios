@@ -162,6 +162,20 @@ private struct PostLoadStep1Body: View {
             }
             .pickerStyle(.segmented)
             .onChange(of: draft.mode) { oldMode, newMode in
+                let allowedCountries = countries(for: newMode)
+                if !allowedCountries.contains(draft.originCountry) {
+                    draft.originCountry = .unselected
+                    draft.origin = ""
+                    draft.originLat = nil
+                    draft.originLng = nil
+                }
+                if !allowedCountries.contains(draft.destinationCountry) {
+                    draft.destinationCountry = .unselected
+                    draft.destination = ""
+                    draft.destLat = nil
+                    draft.destLng = nil
+                }
+                draft.reconcileCountrySensitiveRequirements()
                 // T-031 · 2026-05-20 — Canonical cross-track auto-snap.
                 // When the user flips truck → rail (or any combo), look
                 // up the equivalent equipment in the new mode via
@@ -212,23 +226,17 @@ private struct PostLoadStep1Body: View {
                 _ = oldMode    // silenced — oldMode reserved for future undo/redo
             }
 
-            // ── Country picker (T-003 · 2026-05-20) ─────────────────
-            // Origin + destination country drive customs / hazmat
-            // regulatory dispatch. The canonical `Country` enum in
-            // `Services/FeeMultiplierEngine.swift` has 3 cases (US/MX/CA)
-            // — but `PostLoadDraft.Country` already supports 6 (adds
-            // EU/UK/Asia). Bound to the broader draft enum so EU/UK/Asia
-            // lanes still post; FeeMultiplierEngine.compute(...) clamps
-            // unknown countries to the US multiplier until the fee
-            // engine grows ROW coverage. USMCA chip lights up when
-            // draft.isUSMCA is true (US-CA or US-MX or CA-MX, etc.).
+            // Exact country selection drives server-owned jurisdiction,
+            // registration, commercial and dangerous-goods policy. Truck and
+            // Rail expose only governed ground countries; Vessel remains
+            // worldwide. No country inherits another country's rules or fee.
             LifecycleSection(label: "COUNTRIES", icon: "globe")
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("ORIGIN").font(.system(size: 9, weight: .heavy)).tracking(0.8).foregroundStyle(palette.textTertiary)
-                    Picker("Origin country", selection: $draft.originCountry) {
-                        ForEach(PostLoadDraft.Country.allCases) { c in
-                            Text("\(c.flag) \(c.rawValue)").tag(c)
+                    Picker("Origin country", selection: originCountrySelection) {
+                        ForEach(countries(for: draft.mode)) { c in
+                            Text(countryPickerLabel(c)).tag(c)
                         }
                     }
                     .pickerStyle(.menu)
@@ -242,9 +250,9 @@ private struct PostLoadStep1Body: View {
                     .foregroundStyle(palette.textTertiary)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("DESTINATION").font(.system(size: 9, weight: .heavy)).tracking(0.8).foregroundStyle(palette.textTertiary)
-                    Picker("Destination country", selection: $draft.destinationCountry) {
-                        ForEach(PostLoadDraft.Country.allCases) { c in
-                            Text("\(c.flag) \(c.rawValue)").tag(c)
+                    Picker("Destination country", selection: destinationCountrySelection) {
+                        ForEach(countries(for: draft.mode)) { c in
+                            Text(countryPickerLabel(c)).tag(c)
                         }
                     }
                     .pickerStyle(.menu)
@@ -309,6 +317,48 @@ private struct PostLoadStep1Body: View {
                 .labelsHidden()
             }
         }
+    }
+
+    private func countries(for mode: PostLoadDraft.Mode) -> [PostLoadDraft.Country] {
+        switch mode {
+        case .truck, .rail:
+            return [.unselected] + PostLoadDraft.Country.supportedGroundCases
+        case .vessel:
+            return PostLoadDraft.Country.allCases
+        }
+    }
+
+    private var originCountrySelection: Binding<PostLoadDraft.Country> {
+        Binding(
+            get: { draft.originCountry },
+            set: { country in
+                guard country != draft.originCountry else { return }
+                draft.originCountry = country
+                draft.origin = ""
+                draft.originLat = nil
+                draft.originLng = nil
+                draft.reconcileCountrySensitiveRequirements()
+            }
+        )
+    }
+
+    private var destinationCountrySelection: Binding<PostLoadDraft.Country> {
+        Binding(
+            get: { draft.destinationCountry },
+            set: { country in
+                guard country != draft.destinationCountry else { return }
+                draft.destinationCountry = country
+                draft.destination = ""
+                draft.destLat = nil
+                draft.destLng = nil
+                draft.reconcileCountrySensitiveRequirements()
+            }
+        )
+    }
+
+    private func countryPickerLabel(_ country: PostLoadDraft.Country) -> String {
+        guard country.isExactISO else { return country.label }
+        return "\(country.flag) \(country.rawValue) · \(country.label)"
     }
 
     @ViewBuilder
