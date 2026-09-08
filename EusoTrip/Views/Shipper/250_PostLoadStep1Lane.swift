@@ -164,16 +164,10 @@ private struct PostLoadStep1Body: View {
             .onChange(of: draft.mode) { oldMode, newMode in
                 let allowedCountries = countries(for: newMode)
                 if !allowedCountries.contains(draft.originCountry) {
-                    draft.originCountry = .unselected
-                    draft.origin = ""
-                    draft.originLat = nil
-                    draft.originLng = nil
+                    draft.replaceOrigin(text: "", country: .unselected)
                 }
                 if !allowedCountries.contains(draft.destinationCountry) {
-                    draft.destinationCountry = .unselected
-                    draft.destination = ""
-                    draft.destLat = nil
-                    draft.destLng = nil
+                    draft.replaceDestination(text: "", country: .unselected)
                 }
                 draft.reconcileCountrySensitiveRequirements()
                 // T-031 · 2026-05-20 — Canonical cross-track auto-snap.
@@ -291,7 +285,8 @@ private struct PostLoadStep1Body: View {
                     lng:  $draft.originLng,
                     placeholder: "City, ST or lat,lng",
                     country: { draft.originCountry.hereCountryCode },
-                    declaredCountryCode: { draft.originCountry.rawValue }
+                    declaredCountryCode: { draft.originCountry.rawValue },
+                    replacementID: { draft.originReplacementID }
                 )
             }
             field(label: "Destination") {
@@ -301,7 +296,8 @@ private struct PostLoadStep1Body: View {
                     lng:  $draft.destLng,
                     placeholder: "City, ST or lat,lng",
                     country: { draft.destinationCountry.hereCountryCode },
-                    declaredCountryCode: { draft.destinationCountry.rawValue }
+                    declaredCountryCode: { draft.destinationCountry.rawValue },
+                    replacementID: { draft.destinationReplacementID }
                 )
             }
             field(label: "Pickup window") {
@@ -335,10 +331,7 @@ private struct PostLoadStep1Body: View {
             get: { draft.originCountry },
             set: { country in
                 guard country != draft.originCountry else { return }
-                draft.originCountry = country
-                draft.origin = ""
-                draft.originLat = nil
-                draft.originLng = nil
+                draft.replaceOrigin(text: "", country: country)
                 draft.reconcileCountrySensitiveRequirements()
             }
         )
@@ -349,10 +342,7 @@ private struct PostLoadStep1Body: View {
             get: { draft.destinationCountry },
             set: { country in
                 guard country != draft.destinationCountry else { return }
-                draft.destinationCountry = country
-                draft.destination = ""
-                draft.destLat = nil
-                draft.destLng = nil
+                draft.replaceDestination(text: "", country: country)
                 draft.reconcileCountrySensitiveRequirements()
             }
         )

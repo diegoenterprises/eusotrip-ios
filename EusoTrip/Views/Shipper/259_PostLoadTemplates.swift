@@ -98,8 +98,9 @@ private struct TemplatesBody: View {
     }
 
     private func apply(_ tpl: LoadTemplate) {
-        draft.origin = tpl.origin ?? ""
-        draft.destination = tpl.destination ?? ""
+        // This legacy payload carries no country or coordinate evidence.
+        draft.replaceOrigin(text: tpl.origin ?? "", country: .unselected)
+        draft.replaceDestination(text: tpl.destination ?? "", country: .unselected)
         draft.equipmentType = tpl.equipmentType ?? ""
         draft.weight = tpl.weight
         draft.rate = tpl.rate

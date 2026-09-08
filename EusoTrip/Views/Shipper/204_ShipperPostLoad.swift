@@ -112,6 +112,8 @@ struct ShipperPostLoad: View {
     @State private var destLng: Double? = nil
     @State private var originCountryCode: String = ""
     @State private var destinationCountryCode: String = ""
+    @State private var originReplacementID = UUID()
+    @State private var destinationReplacementID = UUID()
     @State private var cargoType: ShipperAPI.CargoType = .general
     @State private var hasPickupDate: Bool = false
     @State private var pickupDate: Date = Date()
@@ -934,6 +936,8 @@ struct ShipperPostLoad: View {
         // text inline.
         .onChange(of: origin)      { _, _ in recomputeETAIfReady() }
         .onChange(of: destination) { _, _ in recomputeETAIfReady() }
+        .onChange(of: originReplacementID) { _, _ in recomputeETAIfReady() }
+        .onChange(of: destinationReplacementID) { _, _ in recomputeETAIfReady() }
     }
 
     private var postLoadCountryAndModeReactions: some View {
@@ -1504,12 +1508,14 @@ struct ShipperPostLoad: View {
         invalidateCommitAuthority()
         defer { recomputeETAIfReady() }
         if let o = tpl.origin {
+            originReplacementID = UUID()
             origin = locationDisplay(o)
             originLat = nil; originLng = nil
             originStateCode = nil
             originCountryCode = templateCountry(o.countryCode)
         }
         if let d = tpl.destination {
+            destinationReplacementID = UUID()
             destination = locationDisplay(d)
             destLat = nil; destLng = nil
             destStateCode = nil
@@ -1637,6 +1643,7 @@ struct ShipperPostLoad: View {
 
         // — Lane —
         if let originCity = fields["originCity"] ?? fields["pickupCity"] ?? fields["shipperCity"] ?? fields["origin"] {
+            originReplacementID = UUID()
             let state = fields["originState"] ?? fields["pickupState"] ?? fields["shipperState"]
             origin = [originCity, state].compactMap { $0?.isEmpty == false ? $0 : nil }
                         .joined(separator: ", ")
@@ -1644,6 +1651,7 @@ struct ShipperPostLoad: View {
             wrote.append("Origin")
         }
         if let destCity = fields["destinationCity"] ?? fields["deliveryCity"] ?? fields["consigneeCity"] ?? fields["destination"] {
+            destinationReplacementID = UUID()
             let state = fields["destinationState"] ?? fields["deliveryState"] ?? fields["consigneeState"]
             destination = [destCity, state].compactMap { $0?.isEmpty == false ? $0 : nil }
                             .joined(separator: ", ")
@@ -2374,6 +2382,8 @@ struct ShipperPostLoad: View {
         invalidateEndpointResolution()
         invalidateCommitAuthority()
         defer { recomputeETAIfReady() }
+        originReplacementID = UUID()
+        destinationReplacementID = UUID()
         origin = snap.origin
         destination = snap.destination
         originLat = snap.originLat; originLng = snap.originLng
@@ -2862,6 +2872,7 @@ struct ShipperPostLoad: View {
                               lng: $originLng,
                               countryCode: $originCountryCode,
                               stateCode: $originStateCode,
+                              replacementID: $originReplacementID,
                               placeholder: "City, ST or lat,lng · e.g. Houston, TX")
                     laneConnector
                     laneField(label: "DESTINATION",
@@ -2870,6 +2881,7 @@ struct ShipperPostLoad: View {
                               lng: $destLng,
                               countryCode: $destinationCountryCode,
                               stateCode: $destStateCode,
+                              replacementID: $destinationReplacementID,
                               placeholder: "City, ST or lat,lng · e.g. Dallas, TX")
                 }
                 .padding(Space.s4)
@@ -2901,6 +2913,7 @@ struct ShipperPostLoad: View {
         lng: Binding<Double?>,
         countryCode: Binding<String>,
         stateCode: Binding<String?>,
+        replacementID: Binding<UUID>,
         placeholder: String
     ) -> some View {
         HStack(alignment: .top, spacing: Space.s3) {
@@ -2923,11 +2936,13 @@ struct ShipperPostLoad: View {
                     lng: lng,
                     placeholder: placeholder,
                     country: { hereCountryFilter(countryCode.wrappedValue) },
-                    declaredCountryCode: { countryCode.wrappedValue }
+                    declaredCountryCode: { countryCode.wrappedValue },
+                    replacementID: { replacementID.wrappedValue }
                 )
                 .disabled(isSubmitting)
                 Picker("Country", selection: countrySelection(text: text, lat: lat, lng: lng,
-                                                              countryCode: countryCode, stateCode: stateCode)) {
+                                                              countryCode: countryCode, stateCode: stateCode,
+                                                              replacementID: replacementID)) {
                     Text("Choose country").tag("")
                     if let retained = retainedUnavailableCountry(countryCode.wrappedValue) {
                         Text("\(retained.code) · unavailable for \(transportMode.displayName)")
@@ -3000,6 +3015,8 @@ struct ShipperPostLoad: View {
         invalidateEndpointResolution()
         invalidateCommitAuthority()
         defer { recomputeETAIfReady() }
+        originReplacementID = UUID()
+        destinationReplacementID = UUID()
         withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
             let previousOrigin = origin
             let previousOriginLat = originLat
@@ -3043,10 +3060,11 @@ struct ShipperPostLoad: View {
     // transfer complete endpoint records and must not use this binding setter.
     private func countrySelection(
         text: Binding<String>, lat: Binding<Double?>, lng: Binding<Double?>,
-        countryCode: Binding<String>, stateCode: Binding<String?>
+        countryCode: Binding<String>, stateCode: Binding<String?>, replacementID: Binding<UUID>
     ) -> Binding<String> {
         Binding(get: { countryCode.wrappedValue }, set: { value in
             guard value != countryCode.wrappedValue else { return }
+            replacementID.wrappedValue = UUID()
             self.invalidateEndpointResolution()
             self.invalidateCommitAuthority()
             text.wrappedValue = ""
@@ -3245,7 +3263,7 @@ struct ShipperPostLoad: View {
     /// geocoder resolves them; the committed load later becomes the only
     /// subject accepted by purpose=posting route authority.
     private var endpointResolutionKey: String {
-        "\(transportMode.rawValue)|\(originCountryCode)|\(destinationCountryCode)|\(originLat ?? .nan),\(originLng ?? .nan)|\(destLat ?? .nan),\(destLng ?? .nan)|\(origin)|\(destination)"
+        "\(originReplacementID)|\(destinationReplacementID)|\(transportMode.rawValue)|\(originCountryCode)|\(destinationCountryCode)|\(originLat ?? .nan),\(originLng ?? .nan)|\(destLat ?? .nan),\(destLng ?? .nan)|\(origin)|\(destination)"
     }
 
     private func invalidateEndpointResolution() {
@@ -9677,6 +9695,9 @@ struct ShipperPostLoad: View {
     }
 
     private func resetForm() {
+        invalidateEndpointResolution()
+        originReplacementID = UUID()
+        destinationReplacementID = UUID()
         origin = ""
         destination = ""
         originLat = nil; originLng = nil

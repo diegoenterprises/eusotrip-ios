@@ -99,13 +99,33 @@ final class EusoTripAPI {
 
 @MainActor
 final class AddressHarness {
-    var text = "A"
-    var lat: Double? = 10
-    var lng: Double? = 20
+    var storedText = "A"
+    var storedLat: Double? = 10
+    var storedLng: Double? = 20
+    var textBinding: Binding<String>?
+    var latBinding: Binding<Double?>?
+    var lngBinding: Binding<Double?>?
+    var text: String {
+        get { if let textBinding { return textBinding.wrappedValue }; return storedText }
+        set { if let textBinding { textBinding.wrappedValue = newValue } else { storedText = newValue } }
+    }
+    var lat: Double? {
+        get { if let latBinding { return latBinding.wrappedValue }; return storedLat }
+        set { if let latBinding { latBinding.wrappedValue = newValue } else { storedLat = newValue } }
+    }
+    var lng: Double? {
+        get { if let lngBinding { return lngBinding.wrappedValue }; return storedLng }
+        set { if let lngBinding { lngBinding.wrappedValue = newValue } else { storedLng = newValue } }
+    }
     var declaredCountry: String? = "USA"
     var declaredISO: String? = "US"
-    var country: @MainActor () -> String? { { self.declaredCountry } }
-    var declaredCountryCode: @MainActor () -> String? { { self.declaredISO } }
+    var replacementRevision: UUID?
+    var countrySource: (() -> String?)?
+    var isoSource: (() -> String?)?
+    var replacementSource: (() -> UUID?)?
+    var country: @MainActor () -> String? { { if let source = self.countrySource { return source() }; return self.declaredCountry } }
+    var declaredCountryCode: @MainActor () -> String? { { if let source = self.isoSource { return source() }; return self.declaredISO } }
+    var replacementID: @MainActor () -> UUID? { { if let source = self.replacementSource { return source() }; return self.replacementRevision } }
     var anchor: (lat: Double, lng: Double) = (39.5, -98)
     var suggestions: [HereSuggestion] = []
     var isLoading = false
@@ -114,6 +134,7 @@ final class AddressHarness {
     var activeRequestID = UUID()
     var appliedSelectionText: String?
     var observedText: String?
+    var observedInputContext: InputContext?
     var focused = true
     // ADDRESS_BEHAVIOR
 }
@@ -149,6 +170,7 @@ final class PostingHarness {
     var originLat: Double? = nil, originLng: Double? = nil
     var destLat: Double? = nil, destLng: Double? = nil
     var originCountryCode = "US", destinationCountryCode = "CA"
+    var originReplacementID = UUID(), destinationReplacementID = UUID()
     var originStateCode: String? = "TX", destStateCode: String? = "ON"
     var transportMode: Mode = .truck
     var lastRoutedKey = ""
@@ -187,6 +209,7 @@ final class PostingHarness {
     var originLngBinding: Binding<Double?> { Binding(get: { self.originLng }, set: { self.originLng = $0 }) }
     var originCountryBinding: Binding<String> { Binding(get: { self.originCountryCode }, set: { self.originCountryCode = $0 }) }
     var originStateBinding: Binding<String?> { Binding(get: { self.originStateCode }, set: { self.originStateCode = $0 }) }
+    var originReplacementBinding: Binding<UUID> { Binding(get: { self.originReplacementID }, set: { self.originReplacementID = $0 }) }
     // COUNTRY_BEHAVIOR
     // ENDPOINT_BEHAVIOR
     // TEMPLATE_BEHAVIOR
@@ -195,6 +218,57 @@ final class PostingHarness {
     // COUNTRY_VALIDITY
     // COUNTRY_REACTIONS
     // RESTORE_ENDPOINT_PREFIX
+}
+
+@MainActor
+final class SharedDraftHarness {
+    typealias CargoType = ShipperAPI.CargoType
+    struct Country {
+        let rawValue: String
+        static let unselected = Country(rawValue: "")
+        init(rawValue: String) { self.rawValue = rawValue }
+        init?(serverCountryCode: String) {
+            guard ["US", "CA", "MX"].contains(serverCountryCode) else { return nil }
+            self.rawValue = serverCountryCode
+        }
+    }
+    struct ServerDraft {
+        struct Location { let displayText: String; let lat: Double?; let lng: Double? }
+        var origin: Location?, destination: Location?
+        var originCountry: String?, destinationCountry: String?
+    }
+    var origin = "Old origin", destination = "Old destination"
+    var originLat: Double? = 10, originLng: Double? = 20
+    var destLat: Double? = 40, destLng: Double? = 50
+    var originCountry = Country(rawValue: "US"), destinationCountry = Country(rawValue: "CA")
+    var originReplacementID = UUID(), destinationReplacementID = UUID()
+    var mode: Mode = .truck
+    var pickupDate: Date?, deliveryDate: Date?
+    var equipmentType = "", notes = ""
+    var weight: Double?, rate: Double?
+    var cargoType: ShipperAPI.CargoType = .general
+    func cancelServerDraftHydration() {}
+    // SHARED_REPLACEMENT_METHODS
+    // SHARED_RESTORE_PREFIX
+    // SHARED_RESET_PREFIX
+}
+
+typealias PostLoadDraft = SharedDraftHarness
+struct LoadTemplate {
+    var origin: String?, destination: String?, equipmentType: String?
+    var weight: Double?, rate: Double?, notes: String?, cargoType: String?
+}
+extension Notification.Name { static let eusoShipperNavSwap = Notification.Name("fixture-navigation") }
+@MainActor final class PickerHarness {
+    let draft: SharedDraftHarness
+    let slot: String
+    init(draft: SharedDraftHarness, slot: String) { self.draft = draft; self.slot = slot }
+    // PICKER_APPLY
+}
+@MainActor final class TemplateHarness {
+    let draft: SharedDraftHarness
+    init(draft: SharedDraftHarness) { self.draft = draft }
+    // SHARED_TEMPLATE_APPLY
 }
 
 @MainActor
@@ -211,6 +285,7 @@ struct Verification {
             try await verifyAddress(&passed)
             try await verifyEndpoints(&passed)
             try await verifyRestarts(&passed)
+            try await verifyTransfers(&passed)
             print("PASS \(passed) exact-method host cases; fixture providers, no app/device run")
         } catch {
             print("FAIL: \(error)")
@@ -222,6 +297,15 @@ struct Verification {
     static func verifyAddress(_ passed: inout Int) async throws {
         let provider = HereGeocodingClient.shared.pending
         let resolved = ResolvedPlace(coordinate: Coordinate(latitude: 30, longitude: -97), label: "Resolved A")
+        let transfer = AddressHarness()
+        transfer.handleTextChange("A")
+        transfer.replacementRevision = UUID()
+        transfer.text = "Restored address"
+        transfer.lat = 40; transfer.lng = -80
+        transfer.handleTextChange(transfer.text)
+        try check(transfer.lat == 40 && transfer.lng == -80, "record transfer was treated as manual text editing")
+        transfer.invalidateAddressRequests()
+        passed += 1
         for kind in ["edit", "aba", "live-country", "clear", "disappear", "coordinates"] {
             let h = AddressHarness()
             let id = "late-\(kind)"
@@ -419,7 +503,8 @@ struct Verification {
         let h = PostingHarness()
         h.originLat = 10; h.originLng = 20; h.destLat = 40; h.destLng = 50
         let binding = h.countrySelection(text: h.originBinding, lat: h.originLatBinding, lng: h.originLngBinding,
-                                         countryCode: h.originCountryBinding, stateCode: h.originStateBinding)
+                                         countryCode: h.originCountryBinding, stateCode: h.originStateBinding,
+                                         replacementID: h.originReplacementBinding)
         binding.wrappedValue = "US"
         try check(h.originLat == 10 && h.authorityInvalidations == 0, "same-country selection cleared endpoint")
         binding.wrappedValue = "CA"
@@ -524,6 +609,168 @@ struct Verification {
         firstAppearance.draftHydrationTask = Task {}
         firstAppearance.hydrateDraftOnFirstAppearanceIfNeeded()
         try check(firstAppearance.hydrationStarts == 1, "appearance duplicated an in-flight hydration")
+        passed += 1
+    }
+
+    @MainActor
+    static func mainField(_ parent: PostingHarness, origin: Bool) -> AddressHarness {
+        let field = AddressHarness()
+        field.textBinding = Binding(get: { origin ? parent.origin : parent.destination }, set: {
+            if origin { parent.origin = $0 } else { parent.destination = $0 }
+        })
+        field.latBinding = Binding(get: { origin ? parent.originLat : parent.destLat }, set: {
+            if origin { parent.originLat = $0 } else { parent.destLat = $0 }
+        })
+        field.lngBinding = Binding(get: { origin ? parent.originLng : parent.destLng }, set: {
+            if origin { parent.originLng = $0 } else { parent.destLng = $0 }
+        })
+        field.isoSource = { origin ? parent.originCountryCode : parent.destinationCountryCode }
+        field.countrySource = { parent.hereCountryFilter(origin ? parent.originCountryCode : parent.destinationCountryCode) }
+        field.replacementSource = { origin ? parent.originReplacementID : parent.destinationReplacementID }
+        _ = field.synchronizeInputContext()
+        return field
+    }
+
+    @MainActor
+    static func sharedField(_ parent: SharedDraftHarness, origin: Bool) -> AddressHarness {
+        let field = AddressHarness()
+        field.textBinding = Binding(get: { origin ? parent.origin : parent.destination }, set: {
+            if origin { parent.origin = $0 } else { parent.destination = $0 }
+        })
+        field.latBinding = Binding(get: { origin ? parent.originLat : parent.destLat }, set: {
+            if origin { parent.originLat = $0 } else { parent.destLat = $0 }
+        })
+        field.lngBinding = Binding(get: { origin ? parent.originLng : parent.destLng }, set: {
+            if origin { parent.originLng = $0 } else { parent.destLng = $0 }
+        })
+        field.isoSource = { origin ? parent.originCountry.rawValue : parent.destinationCountry.rawValue }
+        field.countrySource = { nil }
+        field.replacementSource = { origin ? parent.originReplacementID : parent.destinationReplacementID }
+        _ = field.synchronizeInputContext()
+        return field
+    }
+
+    @MainActor
+    static func verifyTransfers(_ passed: inout Int) async throws {
+        let provider = HereGeocodingClient.shared.pending
+        let resolved = ResolvedPlace(coordinate: Coordinate(latitude: 30, longitude: -97), label: "Late selected place")
+        for changedText in [false, true] {
+            for contextFirst in [false, true] {
+                let parent = PostingHarness()
+                let field = mainField(parent, origin: true)
+                let id = "composed-restore-\(changedText)-\(contextFirst)"
+                field.selectSuggestion(suggestion(id)); let pending = field.selectionTask!
+                try await eventually { provider.has(id) }
+                parent.applyStoredDraft(.init(origin: changedText ? "Restored origin" : parent.origin,
+                    destination: parent.destination, originLat: 40, originLng: -80, destLat: 45, destLng: -81,
+                    originCountryCode: "US", destinationCountryCode: "CA"))
+                parent.invalidateEndpointResolution()
+                if contextFirst { _ = field.synchronizeInputContext() }
+                field.handleTextChange(parent.origin)
+                _ = field.synchronizeInputContext()
+                try provider.complete(id, .success(resolved)); await pending.value
+                try check(parent.originLat == 40 && parent.originLng == -80, "composed restore lost its pin")
+                try check(parent.origin == (changedText ? "Restored origin" : "Origin A"), "old selection replaced restored record")
+                try check(parent.destLat == 45 && field.suggestions.isEmpty && !field.isLoading, "restore mutated opposite endpoint or left stale query")
+                field.invalidateAddressRequests()
+                passed += 1
+            }
+        }
+
+        let swapped = PostingHarness()
+        swapped.originLat = 10; swapped.originLng = 20; swapped.destLat = 40; swapped.destLng = 50
+        let originField = mainField(swapped, origin: true)
+        let destinationField = mainField(swapped, origin: false)
+        swapped.swapEndpoints()
+        swapped.invalidateEndpointResolution()
+        originField.handleTextChange(swapped.origin)
+        _ = destinationField.synchronizeInputContext()
+        destinationField.handleTextChange(swapped.destination)
+        try check(swapped.originLat == 40 && swapped.destLat == 10, "composed swap lost transferred pins")
+        try check(swapped.originCountryCode == "CA" && swapped.destinationCountryCode == "US", "composed swap lost country declarations")
+        originField.invalidateAddressRequests(); destinationField.invalidateAddressRequests()
+        passed += 1
+
+        let partiallyTemplated = PostingHarness()
+        partiallyTemplated.originLat = 10; partiallyTemplated.originLng = 20
+        partiallyTemplated.destLat = 40; partiallyTemplated.destLng = 50
+        let partialField = mainField(partiallyTemplated, origin: true)
+        let retainedDestinationID = partiallyTemplated.destinationReplacementID
+        partiallyTemplated.applyTemplate(.init(origin: .init(countryCode: nil, address: partiallyTemplated.origin)))
+        partialField.handleTextChange(partiallyTemplated.origin)
+        try check(partiallyTemplated.originLat == nil && partiallyTemplated.originCountryCode.isEmpty, "partial template retained origin evidence")
+        try check(partiallyTemplated.destLat == 40 && partiallyTemplated.destinationReplacementID == retainedDestinationID, "partial template replaced an absent destination")
+        partialField.invalidateAddressRequests()
+        passed += 1
+
+        let parent = SharedDraftHarness()
+        let field = sharedField(parent, origin: true)
+        field.selectSuggestion(suggestion("same-value-record-aba")); let old = field.selectionTask!
+        try await eventually { provider.has("same-value-record-aba") }
+        let before = parent.originReplacementID
+        parent.replaceOrigin(text: "Intermediate", country: .init(rawValue: "CA"))
+        parent.replaceOrigin(text: "Old origin", country: .init(rawValue: "US"))
+        try check(parent.originReplacementID != before, "identical-value replacement reused an identity")
+        // No SwiftUI observer has run. The live replacement getter must win.
+        try provider.complete("same-value-record-aba", .success(resolved)); await old.value
+        try check(parent.origin == "Old origin" && parent.originLat == nil && !field.isLoading, "record ABA accepted an obsolete callback")
+        _ = field.synchronizeInputContext()
+        passed += 1
+
+        parent.replaceOrigin(text: "Restored", lat: 40, lng: -80, country: .init(rawValue: "CA"))
+        field.editableText.wrappedValue = "C"
+        let editedID = field.activeRequestID
+        _ = field.synchronizeInputContext()
+        field.handleTextChange("Restored")
+        try check(field.text == "C" && field.lat == nil && field.activeRequestID == editedID, "delayed transfer observer undid a manual edit")
+        passed += 1
+
+        parent.replaceOrigin(text: "Restored again", lat: 40, lng: -80, country: .init(rawValue: "US"))
+        field.selectSuggestion(suggestion("selection-after-transfer")); let latest = field.selectionTask!
+        try await eventually { provider.has("selection-after-transfer") }
+        let selectionID = field.activeRequestID
+        _ = field.synchronizeInputContext()
+        field.handleTextChange("Restored again")
+        try check(field.activeRequestID == selectionID && field.isLoading, "delayed transfer observer cancelled a newer selection")
+        try provider.complete("selection-after-transfer", .success(resolved)); await latest.value
+        field.handleTextChange(field.text)
+        try check(parent.origin == resolved.label && parent.originLat == 30, "post-transfer selection failed")
+        field.invalidateAddressRequests()
+        passed += 1
+
+        let originID = parent.originReplacementID, destinationID = parent.destinationReplacementID
+        parent.apply(serverDraft: .init(origin: .init(displayText: "Server origin", lat: 12, lng: 13),
+            destination: .init(displayText: "Server destination", lat: 14, lng: 15)))
+        field.handleTextChange(parent.origin)
+        try check(parent.originLat == 12 && parent.destLat == 14, "shared server draft lost coordinates")
+        try check(parent.originCountry.rawValue.isEmpty && parent.destinationCountry.rawValue.isEmpty, "missing server countries inherited previous draft")
+        try check(parent.originReplacementID != originID && parent.destinationReplacementID != destinationID, "server restore did not replace both identities")
+        passed += 1
+
+        for isOrigin in [true, false] {
+            let d = SharedDraftHarness()
+            let f = sharedField(d, origin: isOrigin)
+            let oldID = isOrigin ? d.originReplacementID : d.destinationReplacementID
+            PickerHarness(draft: d, slot: isOrigin ? "origin" : "destination").apply(address: f.text)
+            _ = f.synchronizeInputContext()
+            try check(f.lat == nil && f.lng == nil, "same-label picker kept old coordinates")
+            try check(f.replacementID() != oldID, "picker reused replacement identity")
+            try check(isOrigin ? d.destLat == 40 : d.originLat == 10, "picker destroyed opposite endpoint")
+            passed += 1
+        }
+
+        let templated = SharedDraftHarness()
+        let templateField = sharedField(templated, origin: true)
+        TemplateHarness(draft: templated).apply(.init(origin: templated.origin, destination: templated.destination))
+        templateField.handleTextChange(templated.origin)
+        try check(templated.originLat == nil && templated.destLat == nil, "text-only template kept old pins")
+        try check(templated.originCountry.rawValue.isEmpty && templated.destinationCountry.rawValue.isEmpty, "text-only template invented country evidence")
+        passed += 1
+
+        let resetID = parent.originReplacementID
+        parent.reset()
+        _ = field.synchronizeInputContext()
+        try check(parent.origin.isEmpty && parent.originLat == nil && parent.destLat == nil && parent.originReplacementID != resetID, "reset retained previous endpoint identity")
         passed += 1
     }
 }

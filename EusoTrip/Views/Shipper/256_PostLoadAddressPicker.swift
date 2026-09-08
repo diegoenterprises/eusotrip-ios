@@ -131,8 +131,8 @@ private struct AddressPickerBody: View {
 
     private func apply(address: String) {
         switch slot {
-        case "origin":      draft.origin = address
-        case "destination": draft.destination = address
+        case "origin":      draft.replaceOrigin(text: address, country: draft.originCountry)
+        case "destination": draft.replaceDestination(text: address, country: draft.destinationCountry)
         default:            break
         }
         NotificationCenter.default.post(name: .eusoShipperNavSwap, object: nil, userInfo: ["screenId": "250"])

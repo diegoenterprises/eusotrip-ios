@@ -208,6 +208,8 @@ final class PostLoadDraft: ObservableObject {
 
     @Published var origin: String = ""
     @Published var destination: String = ""
+    @Published private(set) var originReplacementID = UUID()
+    @Published private(set) var destinationReplacementID = UUID()
     /// Geocoded coordinates captured by `HereAddressField` (HERE
     /// autosuggest selection or "lat,lng" paste). Sent with
     /// `shippers.create` so the load detail map renders the lane and
@@ -220,6 +222,24 @@ final class PostLoadDraft: ObservableObject {
     @Published var pickupDate: Date? = nil
     @Published var deliveryDate: Date? = nil
     @Published var stops: [Stop] = []   // optional intermediate stops
+
+    // Replace a whole endpoint explicitly, even when its label is unchanged.
+    // Background coordinate resolution must not advance these identities.
+    func replaceOrigin(text: String, lat: Double? = nil, lng: Double? = nil, country: Country) {
+        originReplacementID = UUID()
+        origin = text
+        originLat = lat
+        originLng = lng
+        originCountry = country
+    }
+
+    func replaceDestination(text: String, lat: Double? = nil, lng: Double? = nil, country: Country) {
+        destinationReplacementID = UUID()
+        destination = text
+        destLat = lat
+        destLng = lng
+        destinationCountry = country
+    }
 
     // MARK: - Step 2 · Equipment + cargo
 
@@ -522,11 +542,10 @@ final class PostLoadDraft: ObservableObject {
     /// the user starts a new draft.
     func reset() {
         cancelServerDraftHydration()
-        mode = .truck; originCountry = .unselected; destinationCountry = .unselected
-        origin = ""; destination = ""; pickupDate = nil; deliveryDate = nil
-        // Clear the geocoded coordinates too — otherwise "Post another" inherits
-        // the previous load's lat/lng under a blank origin/destination field.
-        originLat = nil; originLng = nil; destLat = nil; destLng = nil
+        mode = .truck
+        replaceOrigin(text: "", country: .unselected)
+        replaceDestination(text: "", country: .unselected)
+        pickupDate = nil; deliveryDate = nil
         stops = []; cargoType = .general; equipmentType = ""
         vertical = nil; trailer = nil
         industrySectorId = nil; industryRuleSetId = nil
@@ -864,12 +883,10 @@ final class PostLoadDraft: ObservableObject {
     }
 
     private func apply(serverDraft row: ServerDraft) {
-        origin = row.origin?.displayText ?? ""
-        destination = row.destination?.displayText ?? ""
-        originLat = row.origin?.lat
-        originLng = row.origin?.lng
-        destLat = row.destination?.lat
-        destLng = row.destination?.lng
+        replaceOrigin(text: row.origin?.displayText ?? "", lat: row.origin?.lat, lng: row.origin?.lng,
+                      country: row.originCountry.flatMap(Country.init(serverCountryCode:)) ?? .unselected)
+        replaceDestination(text: row.destination?.displayText ?? "", lat: row.destination?.lat, lng: row.destination?.lng,
+                           country: row.destinationCountry.flatMap(Country.init(serverCountryCode:)) ?? .unselected)
         pickupDate = row.pickupDate.flatMap(Self.parseISODate)
         deliveryDate = row.deliveryDate.flatMap(Self.parseISODate)
         cargoType = row.cargoType.flatMap(CargoType.init(rawValue:)) ?? .general
@@ -884,12 +901,6 @@ final class PostLoadDraft: ObservableObject {
         notes = row.notes ?? ""
         if let resolvedMode = row.transportMode.flatMap(Mode.init(rawValue:)) {
             mode = resolvedMode
-        }
-        if let resolvedOrigin = row.originCountry.flatMap(Country.init(serverCountryCode:)) {
-            originCountry = resolvedOrigin
-        }
-        if let resolvedDestination = row.destinationCountry.flatMap(Country.init(serverCountryCode:)) {
-            destinationCountry = resolvedDestination
         }
         trailer = nil
         equipmentType = ""

@@ -49,6 +49,8 @@ struct HereAddressField: View {
     var country: @MainActor () -> String? = { nil }
     /// Keep the selected ISO country distinct from the optional provider filter.
     var declaredCountryCode: @MainActor () -> String? = { nil }
+    /// A complete endpoint replacement is not a manual edit or background fix.
+    var replacementID: @MainActor () -> UUID? = { nil }
 
     @Environment(\.palette) private var palette
     @State private var suggestions: [HereSuggestion] = []
@@ -58,6 +60,7 @@ struct HereAddressField: View {
     @State private var activeRequestID = UUID()
     @State private var appliedSelectionText: String? = nil
     @State private var observedText: String? = nil
+    @State private var observedInputContext: InputContext? = nil
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -94,10 +97,8 @@ struct HereAddressField: View {
                 coordChip(coordHint)
             }
         }
-        .onChange(of: country()) { _, _ in invalidateAddressRequests() }
-        .onChange(of: declaredCountryCode()) { _, _ in invalidateAddressRequests() }
-        .onChange(of: anchor.lat) { _, _ in invalidateAddressRequests() }
-        .onChange(of: anchor.lng) { _, _ in invalidateAddressRequests() }
+        .onAppear { _ = synchronizeInputContext() }
+        .onChange(of: inputContext) { _, _ in _ = synchronizeInputContext() }
         .onDisappear { invalidateAddressRequests() }
     }
 
@@ -155,16 +156,39 @@ struct HereAddressField: View {
 
     // MARK: - Behavior
 
+    private struct InputContext: Equatable {
+        let country: String?
+        let declaredCountryCode: String?
+        let replacementID: UUID?
+        let anchorLat: Double
+        let anchorLng: Double
+    }
+
     private struct AddressRequest {
         let id: UUID
         let text: String
-        let country: String?
-        let declaredCountryCode: String?
+        let context: InputContext
+    }
+
+    private var inputContext: InputContext {
+        InputContext(country: country(), declaredCountryCode: declaredCountryCode(),
+                     replacementID: replacementID(), anchorLat: anchor.lat, anchorLng: anchor.lng)
+    }
+
+    private func synchronizeInputContext() -> Bool {
+        let current = inputContext
+        guard current != observedInputContext else { return false }
+        let replaced = current.replacementID != observedInputContext?.replacementID
+        observedInputContext = current
+        invalidateAddressRequests()
+        if replaced { observedText = text }
+        return replaced
     }
 
     private var editableText: Binding<String> {
         Binding(get: { self.text }, set: { value in
             guard value != self.text else { return }
+            _ = self.synchronizeInputContext()
             self.appliedSelectionText = nil
             // Binding edits are synchronous; the selection's observer may
             // still be pending when the user returns to the previous text.
@@ -175,13 +199,12 @@ struct HereAddressField: View {
     }
 
     private func currentAddressRequest() -> AddressRequest {
-        AddressRequest(id: activeRequestID, text: text, country: country(),
-                       declaredCountryCode: declaredCountryCode())
+        AddressRequest(id: activeRequestID, text: text, context: inputContext)
     }
 
     private func ownsAddressRequest(_ request: AddressRequest) -> Bool {
         request.id == activeRequestID && request.text == text
-            && request.country == country() && request.declaredCountryCode == declaredCountryCode()
+            && request.context == inputContext
             && !Task.isCancelled
     }
 
@@ -197,7 +220,9 @@ struct HereAddressField: View {
     }
 
     private func handleTextChange(_ newValue: String) {
-        guard newValue == text, observedText != newValue else { return }
+        guard newValue == text else { return }
+        if synchronizeInputContext() { return }
+        guard observedText != newValue else { return }
         observedText = newValue
         if appliedSelectionText == newValue {
             appliedSelectionText = nil
@@ -254,9 +279,9 @@ struct HereAddressField: View {
                 "hereMaps.autosuggest",
                 input: In(
                     query: q,
-                    anchor: Anchor(lat: anchor.lat, lng: anchor.lng),
+                    anchor: Anchor(lat: request.context.anchorLat, lng: request.context.anchorLng),
                     limit: 8,
-                    country: request.country
+                    country: request.context.country
                 )
             )
             guard ownsAddressRequest(request) else { return }
@@ -274,6 +299,7 @@ struct HereAddressField: View {
     }
 
     private func selectSuggestion(_ s: HereSuggestion) {
+        _ = synchronizeInputContext()
         invalidateAddressRequests()
         lat = nil
         lng = nil
@@ -306,7 +332,7 @@ struct HereAddressField: View {
             id: s.id,
             title: s.title,
             address: HereAddress(
-                label: s.title, countryCode: request.country, countryName: nil,
+                label: s.title, countryCode: request.context.country, countryName: nil,
                 stateCode: s.stateCode, state: nil, county: nil,
                 city: s.city, district: nil, street: nil,
                 postalCode: nil, houseNumber: nil
