@@ -847,6 +847,8 @@ struct ShipperPostLoad: View {
     /// Cached lat/lng tuple of the last query so we don't re-fire
     /// the routing call on every keystroke.
     @State private var lastRoutedKey: String = ""
+    @State private var endpointResolutionID = UUID()
+    @State private var endpointResolutionTask: Task<Void, Never>? = nil
 
     /// Delivery ETA exists only when a server-owned duration exists.
     private var computedDeliveryETA: Date? {
@@ -938,9 +940,11 @@ struct ShipperPostLoad: View {
         postLoadCelebrationAndEndpointReactions
         .onChange(of: originCountryCode) { _, _ in
             reconcileCountrySensitiveRequirements()
+            recomputeETAIfReady()
         }
         .onChange(of: destinationCountryCode) { _, _ in
             reconcileCountrySensitiveRequirements()
+            recomputeETAIfReady()
         }
         .onChange(of: transportMode) { _, _ in
             recomputeETAIfReady()
@@ -1496,13 +1500,20 @@ struct ShipperPostLoad: View {
     /// `recomputeETAIfReady` path. Equipment + cargo + hazmat fields
     /// pre-populate where the template carries them.
     private func applyTemplate(_ tpl: LoadTemplatesAPI.Template) {
+        invalidateEndpointResolution()
+        invalidateCommitAuthority()
+        defer { recomputeETAIfReady() }
         if let o = tpl.origin {
             origin = locationDisplay(o)
             originLat = nil; originLng = nil
+            originStateCode = nil
+            originCountryCode = templateCountry(o.countryCode)
         }
         if let d = tpl.destination {
             destination = locationDisplay(d)
             destLat = nil; destLng = nil
+            destStateCode = nil
+            destinationCountryCode = templateCountry(d.countryCode)
         }
         if let raw = tpl.cargoType,
            let mapped = ShipperAPI.CargoType(rawValue: raw) {
@@ -2289,11 +2300,16 @@ struct ShipperPostLoad: View {
     }
 
     private func hydrateDraftOnFirstAppearanceIfNeeded() {
-        guard !didHydrateDraft, draftHydrationTask == nil else { return }
+        guard draftHydrationTask == nil else { return }
+        guard !didHydrateDraft else {
+            recomputeETAIfReady()
+            return
+        }
         hydrateDraftIfPresent()
     }
 
     private func tearDownTransientPostLoadWork() {
+        invalidateEndpointResolution()
         draftPersistWork?.cancel()
         cancelDraftHydration()
         rateCompareTask?.cancel()
@@ -2328,6 +2344,7 @@ struct ShipperPostLoad: View {
             if generation == draftHydrationGeneration {
                 draftHydrationTask = nil
             }
+            recomputeETAIfReady()
         }
         draftHydrationTask = task
     }
@@ -2354,12 +2371,17 @@ struct ShipperPostLoad: View {
     }
 
     private func applyStoredDraft(_ snap: PostLoadDraftSnapshot) {
+        invalidateEndpointResolution()
+        invalidateCommitAuthority()
+        defer { recomputeETAIfReady() }
         origin = snap.origin
         destination = snap.destination
         originLat = snap.originLat; originLng = snap.originLng
         destLat = snap.destLat; destLng = snap.destLng
         originCountryCode = snap.originCountryCode ?? ""
         destinationCountryCode = snap.destinationCountryCode ?? ""
+        originStateCode = nil
+        destStateCode = nil
         cargoType = ShipperAPI.CargoType(rawValue: snap.cargoTypeRaw) ?? .general
         equipmentType = EquipmentChoice(rawValue: snap.equipmentTypeRaw) ?? .dryVan
         hasPickupDate = snap.hasPickupDate
@@ -2839,6 +2861,7 @@ struct ShipperPostLoad: View {
                               lat: $originLat,
                               lng: $originLng,
                               countryCode: $originCountryCode,
+                              stateCode: $originStateCode,
                               placeholder: "City, ST or lat,lng · e.g. Houston, TX")
                     laneConnector
                     laneField(label: "DESTINATION",
@@ -2846,6 +2869,7 @@ struct ShipperPostLoad: View {
                               lat: $destLat,
                               lng: $destLng,
                               countryCode: $destinationCountryCode,
+                              stateCode: $destStateCode,
                               placeholder: "City, ST or lat,lng · e.g. Dallas, TX")
                 }
                 .padding(Space.s4)
@@ -2876,6 +2900,7 @@ struct ShipperPostLoad: View {
         lat: Binding<Double?>,
         lng: Binding<Double?>,
         countryCode: Binding<String>,
+        stateCode: Binding<String?>,
         placeholder: String
     ) -> some View {
         HStack(alignment: .top, spacing: Space.s3) {
@@ -2897,10 +2922,12 @@ struct ShipperPostLoad: View {
                     lat: lat,
                     lng: lng,
                     placeholder: placeholder,
-                    country: hereCountryFilter(countryCode.wrappedValue)
+                    country: { hereCountryFilter(countryCode.wrappedValue) },
+                    declaredCountryCode: { countryCode.wrappedValue }
                 )
                 .disabled(isSubmitting)
-                Picker("Country", selection: countryCode) {
+                Picker("Country", selection: countrySelection(text: text, lat: lat, lng: lng,
+                                                              countryCode: countryCode, stateCode: stateCode)) {
                     Text("Choose country").tag("")
                     if let retained = retainedUnavailableCountry(countryCode.wrappedValue) {
                         Text("\(retained.code) · unavailable for \(transportMode.displayName)")
@@ -2970,6 +2997,9 @@ struct ShipperPostLoad: View {
     }
 
     private func swapEndpoints() {
+        invalidateEndpointResolution()
+        invalidateCommitAuthority()
+        defer { recomputeETAIfReady() }
         withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
             let previousOrigin = origin
             let previousOriginLat = originLat
@@ -2994,8 +3024,37 @@ struct ShipperPostLoad: View {
         case "US": return "USA"
         case "CA": return "CAN"
         case "MX": return "MEX"
+        case "GH": return "GHA"
+        case "BD": return "BGD"
+        case "IN": return "IND"
+        case "NG": return "NGA"
+        case "DO": return "DOM"
+        case "GB": return "GBR"
         default: return nil
         }
+    }
+
+    private func templateCountry(_ raw: String?) -> String {
+        let code = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        return Self.postLoadCountries.contains { $0.code == code } ? code : ""
+    }
+
+    // A user country change replaces this endpoint. Draft restore and swap
+    // transfer complete endpoint records and must not use this binding setter.
+    private func countrySelection(
+        text: Binding<String>, lat: Binding<Double?>, lng: Binding<Double?>,
+        countryCode: Binding<String>, stateCode: Binding<String?>
+    ) -> Binding<String> {
+        Binding(get: { countryCode.wrappedValue }, set: { value in
+            guard value != countryCode.wrappedValue else { return }
+            self.invalidateEndpointResolution()
+            self.invalidateCommitAuthority()
+            text.wrappedValue = ""
+            lat.wrappedValue = nil
+            lng.wrappedValue = nil
+            stateCode.wrappedValue = nil
+            countryCode.wrappedValue = value
+        })
     }
 
     /// Bespoke mode-aware endpoint preview. It deliberately contains no route
@@ -3185,36 +3244,57 @@ struct ShipperPostLoad: View {
     /// coordinates were not captured from a suggestion, the server-backed
     /// geocoder resolves them; the committed load later becomes the only
     /// subject accepted by purpose=posting route authority.
+    private var endpointResolutionKey: String {
+        "\(transportMode.rawValue)|\(originCountryCode)|\(destinationCountryCode)|\(originLat ?? .nan),\(originLng ?? .nan)|\(destLat ?? .nan),\(destLng ?? .nan)|\(origin)|\(destination)"
+    }
+
+    private func invalidateEndpointResolution() {
+        endpointResolutionID = UUID()
+        endpointResolutionTask?.cancel()
+        endpointResolutionTask = nil
+        lastRoutedKey = ""
+        isRouting = false
+        routingError = nil
+        routeDistanceMeters = nil
+        routeDurationSeconds = nil
+    }
+
+    private func ownsEndpointResolution(_ id: UUID, key: String) -> Bool {
+        endpointResolutionID == id && endpointResolutionKey == key && !Task.isCancelled
+    }
+
     private func recomputeETAIfReady() {
         let oTrim = origin.trimmingCharacters(in: .whitespacesAndNewlines)
         let dTrim = destination.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !oTrim.isEmpty, !dTrim.isEmpty else {
-            routeDistanceMeters = nil
-            routeDurationSeconds = nil
-            routingError = nil
-            isRouting = false
-            lastRoutedKey = ""
+        guard !oTrim.isEmpty, !dTrim.isEmpty, countrySelectionIsValid else {
+            invalidateEndpointResolution()
             return
         }
-        let key = "\(transportMode.rawValue)|\(originLat ?? .nan),\(originLng ?? .nan)|\(destLat ?? .nan),\(destLng ?? .nan)|\(oTrim)|\(dTrim)"
+        let key = endpointResolutionKey
         guard key != lastRoutedKey else { return }
+        invalidateEndpointResolution()
+        let requestID = endpointResolutionID
+        let capturedOriginLat = originLat, capturedOriginLng = originLng
+        let capturedDestLat = destLat, capturedDestLng = destLng
         lastRoutedKey = key
         isRouting = true
         routingError = nil
-        Task {
+        endpointResolutionTask = Task { @MainActor in
+            guard ownsEndpointResolution(requestID, key: key) else { return }
             do {
                 let originResolved = try await ensureResolved(
                     text: oTrim,
-                    cachedLat: originLat,
-                    cachedLng: originLng
+                    cachedLat: capturedOriginLat,
+                    cachedLng: capturedOriginLng
                 )
+                guard ownsEndpointResolution(requestID, key: key) else { return }
                 let destResolved = try await ensureResolved(
                     text: dTrim,
-                    cachedLat: destLat,
-                    cachedLng: destLng
+                    cachedLat: capturedDestLat,
+                    cachedLng: capturedDestLng
                 )
                 await MainActor.run {
-                    guard self.lastRoutedKey == key else { return }
+                    guard self.ownsEndpointResolution(requestID, key: key) else { return }
                     if originLat == nil { originLat = originResolved.coord.latitude }
                     if originLng == nil { originLng = originResolved.coord.longitude }
                     if destLat == nil   { destLat   = destResolved.coord.latitude   }
@@ -3225,15 +3305,17 @@ struct ShipperPostLoad: View {
                     self.routeDurationSeconds = nil
                     self.routingError = nil
                     self.isRouting = false
+                    self.endpointResolutionTask = nil
                     self.recomputeRateCompareIfReady()
                 }
             } catch {
                 await MainActor.run {
-                    guard self.lastRoutedKey == key else { return }
+                    guard self.ownsEndpointResolution(requestID, key: key) else { return }
                     self.routeDistanceMeters = nil
                     self.routeDurationSeconds = nil
                     self.routingError = humanEndpointMessage(for: error)
                     self.isRouting = false
+                    self.endpointResolutionTask = nil
                 }
             }
         }

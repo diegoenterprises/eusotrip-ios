@@ -290,7 +290,8 @@ private struct PostLoadStep1Body: View {
                     lat:  $draft.originLat,
                     lng:  $draft.originLng,
                     placeholder: "City, ST or lat,lng",
-                    country: draft.originCountry.hereCountryCode
+                    country: { draft.originCountry.hereCountryCode },
+                    declaredCountryCode: { draft.originCountry.rawValue }
                 )
             }
             field(label: "Destination") {
@@ -299,7 +300,8 @@ private struct PostLoadStep1Body: View {
                     lat:  $draft.destLat,
                     lng:  $draft.destLng,
                     placeholder: "City, ST or lat,lng",
-                    country: draft.destinationCountry.hereCountryCode
+                    country: { draft.destinationCountry.hereCountryCode },
+                    declaredCountryCode: { draft.destinationCountry.rawValue }
                 )
             }
             field(label: "Pickup window") {

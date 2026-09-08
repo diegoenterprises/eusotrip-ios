@@ -35,6 +35,7 @@
 import SwiftUI
 import CoreLocation
 
+@MainActor
 struct HereAddressField: View {
     @Binding var text: String
     @Binding var lat: Double?
@@ -44,16 +45,19 @@ struct HereAddressField: View {
     /// centroid (Lebanon, KS) so US lookups bias toward US results
     /// without requiring location authorization.
     var anchor: (lat: Double, lng: Double) = (39.5, -98.0)
-    /// ISO-3166 alpha-3 country code (USA/CAN/MEX) to bias autosuggest to;
-    /// nil = no country filter. Threaded to HERE `in=countryCode:` server-side
-    /// so a Mexico load surfaces Nuevo Laredo, not Laredo TX.
-    var country: String? = nil
+    /// Live HERE alpha-3 filter. nil means unfiltered, not a default jurisdiction.
+    var country: @MainActor () -> String? = { nil }
+    /// Keep the selected ISO country distinct from the optional provider filter.
+    var declaredCountryCode: @MainActor () -> String? = { nil }
 
     @Environment(\.palette) private var palette
     @State private var suggestions: [HereSuggestion] = []
     @State private var isLoading: Bool = false
     @State private var debounceTask: Task<Void, Never>? = nil
-    @State private var suppressNextSuggest: Bool = false
+    @State private var selectionTask: Task<Void, Never>? = nil
+    @State private var activeRequestID = UUID()
+    @State private var appliedSelectionText: String? = nil
+    @State private var observedText: String? = nil
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -62,7 +66,7 @@ struct HereAddressField: View {
                 Image(systemName: parsedBindingCoordinate != nil ? "checkmark.circle.fill" : "magnifyingglass")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(parsedBindingCoordinate != nil ? AnyShapeStyle(LinearGradient.diagonal) : AnyShapeStyle(palette.textTertiary))
-                TextField(placeholder, text: $text)
+                TextField(placeholder, text: editableText)
                     .textFieldStyle(.plain)
                     .font(EType.body)
                     .autocorrectionDisabled(true)
@@ -75,7 +79,7 @@ struct HereAddressField: View {
                     ProgressView().scaleEffect(0.7)
                 } else if !text.isEmpty {
                     Button {
-                        text = ""; lat = nil; lng = nil; suggestions = []
+                        editableText.wrappedValue = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(palette.textTertiary)
@@ -90,6 +94,11 @@ struct HereAddressField: View {
                 coordChip(coordHint)
             }
         }
+        .onChange(of: country()) { _, _ in invalidateAddressRequests() }
+        .onChange(of: declaredCountryCode()) { _, _ in invalidateAddressRequests() }
+        .onChange(of: anchor.lat) { _, _ in invalidateAddressRequests() }
+        .onChange(of: anchor.lng) { _, _ in invalidateAddressRequests() }
+        .onDisappear { invalidateAddressRequests() }
     }
 
     // MARK: - Suggestion list
@@ -112,7 +121,7 @@ struct HereAddressField: View {
     @ViewBuilder
     private func suggestionRow(_ s: HereSuggestion) -> some View {
         Button {
-            Task { await acceptSuggestion(s) }
+            selectSuggestion(s)
         } label: {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "mappin.circle")
@@ -146,20 +155,62 @@ struct HereAddressField: View {
 
     // MARK: - Behavior
 
+    private struct AddressRequest {
+        let id: UUID
+        let text: String
+        let country: String?
+        let declaredCountryCode: String?
+    }
+
+    private var editableText: Binding<String> {
+        Binding(get: { self.text }, set: { value in
+            guard value != self.text else { return }
+            self.appliedSelectionText = nil
+            // Binding edits are synchronous; the selection's observer may
+            // still be pending when the user returns to the previous text.
+            self.observedText = nil
+            self.text = value
+            self.handleTextChange(value)
+        })
+    }
+
+    private func currentAddressRequest() -> AddressRequest {
+        AddressRequest(id: activeRequestID, text: text, country: country(),
+                       declaredCountryCode: declaredCountryCode())
+    }
+
+    private func ownsAddressRequest(_ request: AddressRequest) -> Bool {
+        request.id == activeRequestID && request.text == text
+            && request.country == country() && request.declaredCountryCode == declaredCountryCode()
+            && !Task.isCancelled
+    }
+
+    private func invalidateAddressRequests() {
+        activeRequestID = UUID()
+        debounceTask?.cancel()
+        debounceTask = nil
+        selectionTask?.cancel()
+        selectionTask = nil
+        isLoading = false
+        suggestions = []
+        appliedSelectionText = nil
+    }
+
     private func handleTextChange(_ newValue: String) {
+        guard newValue == text, observedText != newValue else { return }
+        observedText = newValue
+        if appliedSelectionText == newValue {
+            appliedSelectionText = nil
+            return
+        }
+        invalidateAddressRequests()
+
         // Coord paste — short-circuit autosuggest entirely so the user
         // gets a clean confirmation chip without a bogus dropdown.
         if let coordinate = LatLongParser.parse(newValue) {
             lat = coordinate.latitude
             lng = coordinate.longitude
             suggestions = []
-            return
-        }
-
-        // A programmatic suggestion selection owns its resolved coordinate.
-        // Do not clear that coordinate when assigning the suggestion label.
-        if suppressNextSuggest {
-            suppressNextSuggest = false
             return
         }
 
@@ -170,18 +221,18 @@ struct HereAddressField: View {
             lat = nil; lng = nil
         }
 
-        debounceTask?.cancel()
         let q = newValue.trimmingCharacters(in: .whitespaces)
         if q.count < 2 { suggestions = []; return }
 
+        let request = currentAddressRequest()
         debounceTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 300_000_000)
-            if Task.isCancelled { return }
-            await fetchAutosuggest(q)
+            guard ownsAddressRequest(request) else { return }
+            await fetchAutosuggest(q, request: request)
         }
     }
 
-    private func fetchAutosuggest(_ q: String) async {
+    private func fetchAutosuggest(_ q: String, request: AddressRequest) async {
         struct Anchor: Encodable { let lat: Double; let lng: Double }
         struct In: Encodable { let query: String; let anchor: Anchor; let limit: Int; let country: String? }
         struct Item: Decodable, Identifiable {
@@ -194,8 +245,9 @@ struct HereAddressField: View {
             let city: String?; let state: String?; let resultType: String?
         }
 
+        defer { if request.id == activeRequestID { isLoading = false } }
+        guard ownsAddressRequest(request) else { return }
         isLoading = true
-        defer { isLoading = false }
 
         do {
             let items: [Item] = try await EusoTripAPI.shared.query(
@@ -204,14 +256,16 @@ struct HereAddressField: View {
                     query: q,
                     anchor: Anchor(lat: anchor.lat, lng: anchor.lng),
                     limit: 8,
-                    country: country
+                    country: request.country
                 )
             )
+            guard ownsAddressRequest(request) else { return }
             suggestions = items.map {
                 HereSuggestion(id: $0.id, title: $0.title, lat: $0.lat, lng: $0.lng,
                                city: $0.city, stateCode: $0.state, resultType: $0.resultType)
             }
         } catch {
+            guard ownsAddressRequest(request) else { return }
             // Silent — suggestion list disappears on error so the user
             // can still type a free-form address. Server-side geocode
             // fallback runs at submit time so submission isn't blocked.
@@ -219,12 +273,21 @@ struct HereAddressField: View {
         }
     }
 
-    private func acceptSuggestion(_ s: HereSuggestion) async {
-        suppressNextSuggest = true
-        suggestions = []
+    private func selectSuggestion(_ s: HereSuggestion) {
+        invalidateAddressRequests()
+        lat = nil
+        lng = nil
         focused = false
         isLoading = true
-        defer { isLoading = false }
+        let request = currentAddressRequest()
+        selectionTask = Task { await acceptSuggestion(s, request: request) }
+    }
+
+    private func acceptSuggestion(_ s: HereSuggestion, request: AddressRequest) async {
+        // Context can change without a new task (for example, draft restore).
+        // Only this request's UUID may retire its spinner, never a newer owner.
+        defer { if request.id == activeRequestID { isLoading = false; selectionTask = nil } }
+        guard ownsAddressRequest(request) else { return }
 
         // CONFIRMING RESOLVE — do NOT trust the suggestion's ride-along
         // coordinate or its raw title. The autosuggest `at=` hint can drag a
@@ -243,7 +306,7 @@ struct HereAddressField: View {
             id: s.id,
             title: s.title,
             address: HereAddress(
-                label: s.title, countryCode: nil, countryName: nil,
+                label: s.title, countryCode: request.country, countryName: nil,
                 stateCode: s.stateCode, state: nil, county: nil,
                 city: s.city, district: nil, street: nil,
                 postalCode: nil, houseNumber: nil
@@ -255,32 +318,28 @@ struct HereAddressField: View {
             resultType: s.resultType
         )
 
-        if let resolved = await HereGeocodingClient.shared.resolve(hint),
+        let resolved = await HereGeocodingClient.shared.resolve(hint)
+        guard ownsAddressRequest(request) else { return }
+        isLoading = false
+        selectionTask = nil
+        activeRequestID = UUID()
+        if let resolved,
            let coordinate = LatLongParser.validatedCoordinate(
                latitude: resolved.coordinate.latitude,
                longitude: resolved.coordinate.longitude
            ) {
+            appliedSelectionText = resolved.label
             text = resolved.label
             self.lat = coordinate.latitude
             self.lng = coordinate.longitude
-            // Re-suppress: assigning `text` after the await re-fires
-            // onChange, which would re-pop the dropdown.
-            suppressNextSuggest = true
             return
         }
 
-        // Confirming resolve failed entirely (offline / HERE error). Keep the
-        // raw title and the suggestion's own coord if it had one, so the user
-        // isn't blocked — server-side geocode fallback still runs at submit.
+        // Keep editable text after a failed confirmation, never a confirmed pin.
+        appliedSelectionText = s.title
         text = s.title
-        suppressNextSuggest = true
-        if let coordinate = LatLongParser.validatedCoordinate(
-            latitude: s.lat,
-            longitude: s.lng
-        ) {
-            self.lat = coordinate.latitude
-            self.lng = coordinate.longitude
-        }
+        lat = nil
+        lng = nil
     }
 
     private var parsedBindingCoordinate: CLLocationCoordinate2D? {
