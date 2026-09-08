@@ -15,16 +15,6 @@
 
 import SwiftUI
 
-// T-008 (2026-05-20) — `Country` is shadowed inside `PostLoadDraft` by its
-// nested `PostLoadDraft.Country` enum (6-case wizard UI). The canonical
-// 3-case `Country` from `Services/FeeMultiplierEngine.swift` is what the
-// fee engine accepts. A file-scope typealias resolves at file scope BEFORE
-// PostLoadDraft is defined, so `FeeCountry` retains the canonical meaning
-// even inside PostLoadDraft's nested scope. Same pattern for the canonical
-// `TransportMode` (no collision today but futureproof).
-fileprivate typealias FeeCountry = Country
-fileprivate typealias FeeTransportMode = TransportMode
-
 /// One machine-evaluable operational fact for an industry workflow.
 ///
 /// Mirrors the server's `IndustryOperationalFactRequirement.valueType`
@@ -38,6 +28,7 @@ fileprivate typealias FeeTransportMode = TransportMode
 /// and rejects the assessment as stale when they differ.
 enum IndustryOperationalFact: Encodable, Hashable {
     case text(String)
+    case texts([String])
     case number(Double)
     case flag(Bool)
 
@@ -45,6 +36,7 @@ enum IndustryOperationalFact: Encodable, Hashable {
         var container = encoder.singleValueContainer()
         switch self {
         case .text(let value):   try container.encode(value)
+        case .texts(let value):  try container.encode(value)
         case .number(let value): try container.encode(value)
         case .flag(let value):   try container.encode(value)
         }
@@ -87,41 +79,99 @@ final class PostLoadDraft: ObservableObject {
         }
     }
 
-    /// ISO-3166 country pair. Drives customs / hazmat regulatory
-    /// dispatch (US: 49 CFR, ADR for EU, NOM for MX, IMDG for vessel,
-    /// CTPAT for trusted-trader programs, etc.). Country labels are
-    /// canonical per the platform's `cross_border` router schema.
-    enum Country: String, CaseIterable, Identifiable {
-        case US, CA, MX, EU, UK, Asia
-        var id: String { rawValue }
+    /// Exact ISO-3166 country pair. It identifies the movement geography;
+    /// only the server-issued jurisdiction policy may decide which rules,
+    /// records, documents, units, or authorizations apply.
+    struct Country: Hashable, Identifiable, Sendable {
+        let rawValue: String
+
+        static let unselected = Country(rawValue: "")
+        static let US = Country(rawValue: "US")
+        static let CA = Country(rawValue: "CA")
+        static let MX = Country(rawValue: "MX")
+        static let GH = Country(rawValue: "GH")
+        static let BD = Country(rawValue: "BD")
+        static let IN = Country(rawValue: "IN")
+        static let NG = Country(rawValue: "NG")
+        static let DO = Country(rawValue: "DO")
+        static let UK = Country(rawValue: "GB")
+        // Legacy coarse values can still be compared while an unfinished
+        // local draft is inspected, but they are not exact countries and can
+        // never post.
+        static let EU = Country(rawValue: "EU")
+        static let Asia = Country(rawValue: "ASIA")
+
+        private static let exactISOCodes: Set<String> = Set(
+            Locale.Region.isoRegions
+                .map(\.identifier)
+                .filter { $0.count == 2 }
+                .map { $0.uppercased() }
+        )
+
+        static let supportedGroundCases: [Country] = [
+            .US, .CA, .MX, .GH, .BD, .IN, .NG, .DO,
+        ]
+
+        static let allCases: [Country] = [.unselected] + exactISOCodes
+            .map(Country.init(rawValue:))
+            .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+
+        init(rawValue: String) {
+            self.rawValue = rawValue
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+        }
+
+        var id: String { rawValue.isEmpty ? "unselected" : rawValue }
+
+        var isExactISO: Bool { Self.exactISOCodes.contains(rawValue) }
+
+        init?(serverCountryCode: String) {
+            let code = serverCountryCode
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+            let canonical = code == "UK" ? "GB" : code
+            guard Self.exactISOCodes.contains(canonical) else { return nil }
+            self.init(rawValue: canonical)
+        }
+
         var label: String {
-            switch self {
-            case .US: return "United States"
-            case .CA: return "Canada"
-            case .MX: return "Mexico"
-            case .EU: return "European Union"
-            case .UK: return "United Kingdom"
-            case .Asia: return "Asia (other)"
-            }
+            if self == .unselected { return "Choose country" }
+            if self == .EU { return "European Union" }
+            if self == .Asia { return "Asia (other)" }
+            return Locale.current.localizedString(forRegionCode: rawValue) ?? rawValue
         }
+
         var flag: String {
-            switch self { case .US: return "🇺🇸"; case .CA: return "🇨🇦"; case .MX: return "🇲🇽"; case .EU: return "🇪🇺"; case .UK: return "🇬🇧"; case .Asia: return "🌏" }
+            guard isExactISO else { return "" }
+            return rawValue.unicodeScalars.compactMap { scalar in
+                UnicodeScalar(127397 + scalar.value).map(String.init)
+            }.joined()
         }
+
         /// HERE ISO-3166 alpha-3 code for autosuggest country-bias; nil for
-        /// the multi-country buckets (no single HERE code → unbiased, honest).
+        /// countries without an authored conversion. An unbiased lookup is
+        /// preferable to silently searching the wrong country.
         var hereCountryCode: String? {
-            switch self { case .US: return "USA"; case .CA: return "CAN"; case .MX: return "MEX"; default: return nil }
+            [
+                "US": "USA", "CA": "CAN", "MX": "MEX", "GH": "GHA",
+                "BD": "BGD", "IN": "IND", "NG": "NGA", "DO": "DOM",
+                "GB": "GBR",
+            ][rawValue]
         }
     }
 
     @Published var mode: Mode = .truck
-    @Published var originCountry: Country = .US
-    @Published var destinationCountry: Country = .US
+    @Published var originCountry: Country = .unselected
+    @Published var destinationCountry: Country = .unselected
 
     /// Cross-border = origin and destination differ. Drives a
     /// "Customs broker" sub-form on Step 2 + USMCA / VUCEM / CARM
     /// indicator chips on the Review screen.
-    var isCrossBorder: Bool { originCountry != destinationCountry }
+    var isCrossBorder: Bool {
+        originCountry.isExactISO && destinationCountry.isExactISO
+            && originCountry != destinationCountry
+    }
 
     /// USMCA-eligible lanes (US-CA-MX). Drives a verbatim chip on
     /// Review.
@@ -129,6 +179,29 @@ final class PostLoadDraft: ObservableObject {
         let usmca: Set<Country> = [.US, .CA, .MX]
         return usmca.contains(originCountry) && usmca.contains(destinationCountry)
             && originCountry != destinationCountry
+    }
+
+    /// U.S. road credentials are only meaningful when a Truck lane enters
+    /// U.S. jurisdiction. Other countries and modes are governed by their
+    /// exact server-issued country/mode policy receipt.
+    var laneUsesUSRoadRules: Bool {
+        mode == .truck && (originCountry == .US || destinationCountry == .US)
+    }
+
+    /// AAR terminology is retained only for Rail lanes touching the North
+    /// American interchange network. Other Rail lanes collect neutral operator
+    /// and car-class identifiers instead of relabeling them as AAR evidence.
+    var laneUsesNorthAmericanRailIdentity: Bool {
+        let northAmericanRail: Set<Country> = [.US, .CA, .MX]
+        return mode == .rail
+            && (northAmericanRail.contains(originCountry)
+                || northAmericanRail.contains(destinationCountry))
+    }
+
+    func reconcileCountrySensitiveRequirements() {
+        guard !laneUsesUSRoadRules else { return }
+        requiredEndorsements.removeAll()
+        minSafetyRating = ""
     }
 
     // MARK: - Step 1 · Lane
@@ -171,20 +244,10 @@ final class PostLoadDraft: ObservableObject {
     @Published var cargoType: CargoType = .general
     @Published var equipmentType: String = ""
     @Published var weight: Double? = nil
-    /// The unit `weight` is expressed in — the ONE value both the local
-    /// classification mirror and the wire read.
-    ///
-    /// 2026-08-07: this used to exist only as a hardcoded `"lbs"` inside the
-    /// mirror, while `shippers.create` received no unit at all. The server
-    /// requires a quantity unit for every dangerous-goods post
-    /// (`assessCargoClassification` → "regulated-material quantity unit"), so
-    /// the mirror said "ready", the button went green, and the post was then
-    /// refused. Both readers now resolve the same stored value.
-    ///
-    /// It is not an invented default: the wizard's Step-2 field is labelled
-    /// "WEIGHT (LB)" (251_PostLoadStep2Equipment), so pounds is what the
-    /// poster is entering. A surface that offers a unit picker sets this.
-    @Published var weightUnit: String = "lbs"
+    /// Explicit mass unit for `weight`. Country never selects this silently;
+    /// the poster declares the unit and the exact same token travels through
+    /// classification, industry assessment, persistence, and readback.
+    @Published var weightUnit: String = ""
     @Published var commodity: String = ""
 
     // ── T-005 / T-006 (canonical lock-in, 2026-05-20) ──
@@ -226,7 +289,7 @@ final class PostLoadDraft: ObservableObject {
 
     // T-034 · 2026-05-20 — Cross-track identifier fields.
     // Rendered conditionally on the Step 2 equipment screen by mode:
-    //   rail   → reporting marks + AAR car class
+    //   rail   → operator / wagon mark + car class (AAR only when applicable)
     //   vessel → BIC + ISO 6346 + IMO + MMSI
     // All optional/empty when unused. Stuffed into composedNotes() at
     // submit time as `[RAIL] MARKS=BNSF AAR=C113` or `[VESSEL] BIC=...`
@@ -282,6 +345,9 @@ final class PostLoadDraft: ObservableObject {
     // Reefer sub-fields.
     @Published var reeferTempLow: Double? = nil
     @Published var reeferTempHigh: Double? = nil
+    /// Explicit F/C declaration. No locale or country implies a temperature
+    /// unit because contracts can use either even within one jurisdiction.
+    @Published var reeferTemperatureUnit: String = ""
     @Published var preCoolRequired: Bool = false
     @Published var continuousMode: Bool = true
 
@@ -307,7 +373,7 @@ final class PostLoadDraft: ObservableObject {
     /// Optional escort headcount — 1 lead, 2 lead+chase, 3+ for
     /// permitted oversized convoys. nil = "router decides".
     @Published var escortCount: Int? = nil
-    /// CDL endorsements the assigned driver must hold.
+    /// U.S. CDL / port credentials the assigned Truck driver must hold.
     /// Canonical values: "TWIC", "Hazmat", "Tanker", "DoublesTriples",
     /// "Passenger", "School Bus". Multi-select on the wizard step.
     @Published var requiredEndorsements: [String] = []
@@ -315,16 +381,15 @@ final class PostLoadDraft: ObservableObject {
     /// "chains", "straps", "edge_protectors", "load_locks",
     /// "liftgate", "ramps", "pallet_jack". Multi-select.
     @Published var specialEquipment: [String] = []
-    /// Minimum catalyst combined-single-limit insurance, in USD.
-    /// Server-side rate sheets default to $1M; hazmat lanes typically
-    /// require $5M; high-value cargo $10M+. Stored as a string so the
-    /// server's zod parser handles big-number safely.
-    @Published var minInsuranceCoverage: String = "1000000"
-    /// FMCSA safety rating gate. Canonical values:
+    /// Optional explicit minimum insurance amount and ISO currency. It starts
+    /// empty because country, mode, cargo and contract authority must not be
+    /// replaced by a U.S.-dollar default.
+    @Published var minInsuranceCoverage: String = ""
+    /// Optional FMCSA safety rating gate for U.S. Truck lanes. Canonical values:
     /// "satisfactory" | "conditional" | "unrated" | "any". The
     /// scheduler / book-now flow rejects bidders whose rating is
     /// below this floor.
-    @Published var minSafetyRating: String = "satisfactory"
+    @Published var minSafetyRating: String = ""
     /// Hazmat operating-authority required on the catalyst's
     /// MC docket. Auto-true when `cargoType == .hazmat`.
     @Published var hazmatAuthRequired: Bool = false
@@ -337,9 +402,9 @@ final class PostLoadDraft: ObservableObject {
     /// True = only catalysts with an active contract for this lane
     /// can bid. False = open spot market.
     @Published var contractOnly: Bool = false
-    /// True = require Apple-Pay / EusoWallet escrow before the bid is
-    /// accepted. Surfaces a green "Escrow funded" pill on the iOS
-    /// load detail when true.
+    /// Requests a funded-payment prerequisite before award. The server's
+    /// current award, banking-instrument and settlement policy remains the
+    /// authority; this client flag never proves funds are present.
     @Published var escrowRequired: Bool = false
     /// Optional appointment window enforcement. When true, the driver
     /// can't depart pickup until the EusoTicket appointment slot
@@ -362,6 +427,82 @@ final class PostLoadDraft: ObservableObject {
     @Published var targetRate:   Double? = nil
     /// Auction window in hours (web default = 24).
     @Published var biddingDurationHours: Int = 24
+    /// Explicit ISO 4217 commercial currency. Geography never chooses it.
+    @Published var currencyCode: String = ""
+    /// Explicit pricing basis accepted by the server for the selected mode.
+    @Published var rateUnit: String = ""
+    /// Worldscale-100 flat reference supplied with a Worldscale proposal.
+    /// It is never guessed from a route or market table on-device.
+    @Published var worldscaleFlatReference: Double? = nil
+
+    struct RateUnitOption: Identifiable, Hashable {
+        let id: String
+        let label: String
+    }
+
+    /// Exact server wire values for the selected mode. The labels are
+    /// currency-neutral because `currencyCode` carries the negotiated ISO 4217
+    /// currency independently; the legacy `usd_` token must never make a GHS,
+    /// BDT, INR, NGN, or DOP transaction look like U.S. dollars.
+    var rateUnitOptions: [RateUnitOption] {
+        let options: [(String, String)]
+        switch mode {
+        case .truck:
+            options = [
+                ("usd_per_mile", "Per mile"),
+                ("usd_per_ton_mile", "Per ton-mile"),
+                ("usd_per_metric_ton", "Per metric tonne"),
+                ("usd_per_short_ton", "Per short ton"),
+                ("usd_per_bbl", "Per barrel"),
+                ("usd_per_hour", "Per hour"),
+                ("flat", "Flat amount"),
+                ("usd_total", "Total amount"),
+            ]
+        case .rail:
+            options = [
+                ("usd_per_car_mile", "Per car-mile"),
+                ("usd_per_ton_mile", "Per ton-mile"),
+                ("usd_per_metric_ton", "Per metric tonne"),
+                ("usd_per_short_ton", "Per short ton"),
+                ("usd_per_feu", "Per FEU"),
+                ("usd_per_teu", "Per TEU"),
+                ("flat", "Flat amount"),
+                ("usd_total", "Total amount"),
+            ]
+        case .vessel:
+            options = [
+                ("worldscale", "Worldscale"),
+                ("usd_per_metric_ton", "Per metric tonne"),
+                ("usd_per_short_ton", "Per short ton"),
+                ("usd_per_feu", "Per FEU"),
+                ("usd_per_teu", "Per TEU"),
+                ("usd_per_bbl", "Per barrel"),
+                ("usd_per_hour", "Per hour"),
+                ("flat", "Flat amount"),
+                ("usd_total", "Total amount"),
+            ]
+        }
+        return options.map { RateUnitOption(id: $0.0, label: $0.1) }
+    }
+
+    var selectedRateUnitLabel: String? {
+        rateUnitOptions.first(where: { $0.id == rateUnit })?.label
+    }
+
+    var hasValidCommercialBasis: Bool {
+        let currency = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return currency.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil
+            && rateUnitOptions.contains(where: { $0.id == rateUnit })
+    }
+    /// Explicit, negotiated commercial authority required for every truck
+    /// load. Starts empty; no market-rate or grace-period defaults are applied.
+    @Published var truckDetentionTermsDraft = TruckDetentionTermsDraft()
+
+    // MARK: - Server-owned jurisdiction policy
+
+    @Published var jurisdictionPolicy: JurisdictionPolicySnapshot? = nil
+    @Published var jurisdictionPolicyError: String? = nil
+    @Published var isResolvingJurisdictionPolicy: Bool = false
 
     // MARK: - Submit state
 
@@ -381,7 +522,7 @@ final class PostLoadDraft: ObservableObject {
     /// the user starts a new draft.
     func reset() {
         cancelServerDraftHydration()
-        mode = .truck; originCountry = .US; destinationCountry = .US
+        mode = .truck; originCountry = .unselected; destinationCountry = .unselected
         origin = ""; destination = ""; pickupDate = nil; deliveryDate = nil
         // Clear the geocoded coordinates too — otherwise "Post another" inherits
         // the previous load's lat/lng under a blank origin/destination field.
@@ -398,15 +539,15 @@ final class PostLoadDraft: ObservableObject {
         reportingMarks = ""; aarClass = ""
         bicCode = ""; isoCode = ""; imoNumber = ""; mmsi = ""
         ePodLockOverride = nil
-        weight = nil; weightUnit = "lbs"; commodity = ""
+        weight = nil; weightUnit = ""; commodity = ""
         unNumber = ""; hazmatClass = ""; packingGroup = ""
         properShippingName = ""; ergGuide = nil; chemtrecPhone = ""
-        reeferTempLow = nil; reeferTempHigh = nil
+        reeferTempLow = nil; reeferTempHigh = nil; reeferTemperatureUnit = ""
         preCoolRequired = false; continuousMode = true
         // Web-parity catalyst-requirement fields
         requiresEscort = false; escortCount = nil
         requiredEndorsements = []; specialEquipment = []
-        minInsuranceCoverage = "1000000"; minSafetyRating = "satisfactory"
+        minInsuranceCoverage = ""; minSafetyRating = ""
         hazmatAuthRequired = false
         preferredCatalystIds = []; blockedCatalystIds = []
         contractOnly = false; escrowRequired = false
@@ -416,6 +557,10 @@ final class PostLoadDraft: ObservableObject {
         pricingStrategy = "auction"
         bookNowRate = nil; minimumBid = nil; targetRate = nil
         biddingDurationHours = 24
+        currencyCode = ""; rateUnit = ""; worldscaleFlatReference = nil
+        truckDetentionTermsDraft = TruckDetentionTermsDraft()
+        jurisdictionPolicy = nil; jurisdictionPolicyError = nil
+        isResolvingJurisdictionPolicy = false
         isPosting = false; postError = nil
         postedLoadNumber = nil; postedLoadId = nil
         isHydratingDraft = false; hydrateError = nil; hydratedDraftId = nil
@@ -512,20 +657,31 @@ final class PostLoadDraft: ObservableObject {
         let destination: Location?
         let cargoType: String?
         let rate: Double?
+        let currency: String?
+        let rateUnit: String?
         let weight: Double?
+        let weightUnit: String?
+        let tempMin: Double?
+        let tempMax: Double?
+        let tempUnit: String?
         let notes: String?
         let pickupDate: String?
         let deliveryDate: String?
         let transportMode: String?
+        let originCountry: String?
+        let destinationCountry: String?
         let trailer: String?
         let vertical: String?
         let attachedDocuments: [String]?
         let ePodLockEnabled: Bool?
+        let truckDetentionTerms: TruckDetentionNegotiatedTerms?
 
         private enum CodingKeys: String, CodingKey {
-            case id, loadNumber, origin, destination, cargoType, rate, weight, notes
+            case id, loadNumber, origin, destination, cargoType, rate, currency, rateUnit
+            case weight, weightUnit, tempMin, tempMax, tempUnit, notes
             case pickupDate, deliveryDate, transportMode, trailer, vertical
-            case attachedDocuments, ePodLockEnabled
+            case originCountry, destinationCountry
+            case attachedDocuments, ePodLockEnabled, truckDetentionTerms
         }
 
         init(from decoder: Decoder) throws {
@@ -536,14 +692,26 @@ final class PostLoadDraft: ObservableObject {
             destination = try c.decodeIfPresent(Location.self, forKey: .destination)
             cargoType = try c.decodeIfPresent(String.self, forKey: .cargoType)
             rate = Self.decodeDouble(c, .rate)
+            currency = try c.decodeIfPresent(String.self, forKey: .currency)
+            rateUnit = try c.decodeIfPresent(String.self, forKey: .rateUnit)
             weight = Self.decodeDouble(c, .weight)
+            weightUnit = try c.decodeIfPresent(String.self, forKey: .weightUnit)
+            tempMin = Self.decodeDouble(c, .tempMin)
+            tempMax = Self.decodeDouble(c, .tempMax)
+            tempUnit = try c.decodeIfPresent(String.self, forKey: .tempUnit)
             notes = try c.decodeIfPresent(String.self, forKey: .notes)
             pickupDate = try c.decodeIfPresent(String.self, forKey: .pickupDate)
             deliveryDate = try c.decodeIfPresent(String.self, forKey: .deliveryDate)
             transportMode = try c.decodeIfPresent(String.self, forKey: .transportMode)
+            originCountry = try c.decodeIfPresent(String.self, forKey: .originCountry)
+            destinationCountry = try c.decodeIfPresent(String.self, forKey: .destinationCountry)
             trailer = try c.decodeIfPresent(String.self, forKey: .trailer)
             vertical = try c.decodeIfPresent(String.self, forKey: .vertical)
             attachedDocuments = try c.decodeIfPresent([String].self, forKey: .attachedDocuments)
+            truckDetentionTerms = try c.decodeIfPresent(
+                TruckDetentionNegotiatedTerms.self,
+                forKey: .truckDetentionTerms
+            )
             if let decodedBool = try c.decodeIfPresent(Bool.self, forKey: .ePodLockEnabled) {
                 ePodLockEnabled = decodedBool
             } else if let decodedInt = try c.decodeIfPresent(Int.self, forKey: .ePodLockEnabled) {
@@ -678,6 +846,21 @@ final class PostLoadDraft: ObservableObject {
            Mode(rawValue: rawMode) == nil {
             throw DraftHydrationError.unsupportedValue(field: "transport mode", value: rawMode)
         }
+        for (field, rawCountry) in [
+            ("origin country", row.originCountry),
+            ("destination country", row.destinationCountry),
+        ] {
+            if let rawCountry = rawCountry?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawCountry.isEmpty,
+               Country(serverCountryCode: rawCountry) == nil {
+                throw DraftHydrationError.unsupportedValue(field: field, value: rawCountry)
+            }
+        }
+        if let unit = row.tempUnit?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           !unit.isEmpty,
+           !["F", "C"].contains(unit) {
+            throw DraftHydrationError.unsupportedValue(field: "temperature unit", value: unit)
+        }
     }
 
     private func apply(serverDraft row: ServerDraft) {
@@ -691,9 +874,23 @@ final class PostLoadDraft: ObservableObject {
         deliveryDate = row.deliveryDate.flatMap(Self.parseISODate)
         cargoType = row.cargoType.flatMap(CargoType.init(rawValue:)) ?? .general
         rate = row.rate
+        currencyCode = row.currency?.uppercased() ?? ""
+        rateUnit = row.rateUnit ?? ""
         weight = row.weight
+        weightUnit = row.weightUnit ?? ""
+        reeferTempLow = row.tempMin
+        reeferTempHigh = row.tempMax
+        reeferTemperatureUnit = row.tempUnit?.uppercased() ?? ""
         notes = row.notes ?? ""
-        mode = row.transportMode.flatMap(Mode.init(rawValue:)) ?? .truck
+        if let resolvedMode = row.transportMode.flatMap(Mode.init(rawValue:)) {
+            mode = resolvedMode
+        }
+        if let resolvedOrigin = row.originCountry.flatMap(Country.init(serverCountryCode:)) {
+            originCountry = resolvedOrigin
+        }
+        if let resolvedDestination = row.destinationCountry.flatMap(Country.init(serverCountryCode:)) {
+            destinationCountry = resolvedDestination
+        }
         trailer = nil
         equipmentType = ""
         if let trailer = row.trailer,
@@ -704,6 +901,8 @@ final class PostLoadDraft: ObservableObject {
         vertical = row.vertical.flatMap(Vertical.init(rawValue:))
         attachedDocuments = Set((row.attachedDocuments ?? []).compactMap(DocumentType.init(rawValue:)))
         ePodLockOverride = row.ePodLockEnabled
+        truckDetentionTermsDraft = row.truckDetentionTerms.map(TruckDetentionTermsDraft.init(terms:))
+            ?? TruckDetentionTermsDraft()
     }
 
     private static func parseISODate(_ raw: String) -> Date? {
@@ -718,15 +917,29 @@ final class PostLoadDraft: ObservableObject {
 
     enum ValidationError: Error, LocalizedError {
         case missingOrigin, missingDestination, missingPickup
+        case exactCountryRequired
+        case currencyRequired
+        case rateUnitRequired
+        case worldscaleReferenceRequired
         case hazmatFieldsRequired
+        case weightUnitRequired
         case reeferTempRequired
+        case reeferTemperatureUnitRequired
+        case truckDetentionTermsRequired(String)
         var errorDescription: String? {
             switch self {
             case .missingOrigin:       return "Origin is required."
             case .missingDestination:  return "Destination is required."
             case .missingPickup:       return "Pickup date is required."
+            case .exactCountryRequired: return "Choose an exact origin and destination country."
+            case .currencyRequired: return "Enter the negotiated three-letter settlement currency."
+            case .rateUnitRequired: return "Choose a pricing basis supported by this mode."
+            case .worldscaleReferenceRequired: return "Enter the exact Worldscale-100 flat reference."
             case .hazmatFieldsRequired: return "Hazmat loads require UN, class and proper shipping name."
+            case .weightUnitRequired: return "Choose the unit for the declared cargo weight."
             case .reeferTempRequired:  return "Reefer loads require a setpoint range."
+            case .reeferTemperatureUnitRequired: return "Choose Fahrenheit or Celsius for the reefer range."
+            case .truckDetentionTermsRequired(let reason): return reason
             }
         }
     }
@@ -741,15 +954,48 @@ final class PostLoadDraft: ObservableObject {
         if pickupDate == nil {
             throw ValidationError.missingPickup
         }
+        guard exactCountryCode(originCountry) != nil,
+              exactCountryCode(destinationCountry) != nil else {
+            throw ValidationError.exactCountryRequired
+        }
+        let normalizedCurrency = currencyCode
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        guard normalizedCurrency.range(
+            of: #"^[A-Z]{3}$"#,
+            options: .regularExpression
+        ) != nil else {
+            throw ValidationError.currencyRequired
+        }
+        guard rateUnitOptions.contains(where: { $0.id == rateUnit }) else {
+            throw ValidationError.rateUnitRequired
+        }
+        if rateUnit == "worldscale", rate != nil {
+            guard let worldscaleFlatReference,
+                  worldscaleFlatReference.isFinite,
+                  worldscaleFlatReference > 0 else {
+                throw ValidationError.worldscaleReferenceRequired
+            }
+        }
         if cargoType == .hazmat {
             if unNumber.isEmpty || hazmatClass.isEmpty || properShippingName.isEmpty {
                 throw ValidationError.hazmatFieldsRequired
             }
         }
+        if let weight, weight.isFinite, weight > 0,
+           weightUnit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ValidationError.weightUnitRequired
+        }
         if cargoType == .refrigerated {
             if reeferTempLow == nil || reeferTempHigh == nil {
                 throw ValidationError.reeferTempRequired
             }
+            if !["F", "C"].contains(reeferTemperatureUnit.uppercased()) {
+                throw ValidationError.reeferTemperatureUnitRequired
+            }
+        }
+        if mode == .truck, let reason = truckDetentionTermsDraft.validationMessage {
+            throw ValidationError.truckDetentionTermsRequired(reason)
         }
     }
 
@@ -931,13 +1177,106 @@ final class PostLoadDraft: ObservableObject {
     }
 
     private func exactCountryCode(_ country: Country) -> String? {
-        switch country {
-        case .US: return "US"
-        case .CA: return "CA"
-        case .MX: return "MX"
-        case .UK: return "GB"
-        case .EU, .Asia: return nil
+        country.isExactISO ? country.rawValue : nil
+    }
+
+    private func jurisdictionPolicyRequest() throws -> JurisdictionPolicyResolveRequest {
+        guard let originCode = exactCountryCode(originCountry),
+              let destinationCode = exactCountryCode(destinationCountry) else {
+            throw ValidationError.exactCountryRequired
         }
+
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let equipment = resolvedEquipmentType.map { [$0] } ?? []
+        let trimmedHazardClass = hazmatClass.trimmingCharacters(in: .whitespacesAndNewlines)
+        let productName = commodity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUNNumber = unNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return JurisdictionPolicyResolveRequest(
+            context: JurisdictionPolicyRequestContext(
+                origin: JurisdictionPolicyLocationRequest(countryCode: originCode),
+                destination: JurisdictionPolicyLocationRequest(countryCode: destinationCode),
+                corridor: [],
+                routeKeys: [],
+                nodeIds: [],
+                mode: mode.rawValue,
+                participantRoles: [],
+                vertical: vertical?.rawValue,
+                productName: productName.isEmpty ? nil : productName,
+                productFamily: industrySectorId ?? vertical?.rawValue ?? cargoType.rawValue,
+                unNumber: trimmedUNNumber.isEmpty ? nil : trimmedUNNumber,
+                hazardClasses: trimmedHazardClass.isEmpty ? [] : [trimmedHazardClass],
+                hsCode: nil,
+                stccCode: nil,
+                equipmentTypes: mode == .truck ? equipment : [],
+                vesselTypes: mode == .vessel ? equipment : [],
+                railCarTypes: mode == .rail ? equipment : [],
+                facilityTypes: [],
+                authorizations: [],
+                // The old checklist is not an upload receipt. Until a real
+                // artifact-backed writer is wired, no local toggle is allowed
+                // to satisfy jurisdiction evidence.
+                documents: [],
+                effectiveAt: iso.string(from: pickupDate ?? Date())
+            )
+        )
+    }
+
+    private func refreshJurisdictionPolicy() async throws {
+        let request = try jurisdictionPolicyRequest()
+        let policy = try await JurisdictionPolicyAuthorityClient.resolve(request)
+        jurisdictionPolicy = policy
+        guard jurisdictionPolicyReady else {
+            throw NSError(
+                domain: "EusoTrip.JurisdictionPolicy",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: jurisdictionPolicyBlockReason]
+            )
+        }
+    }
+
+    func prepareJurisdictionPolicyForReview() async {
+        isResolvingJurisdictionPolicy = true
+        jurisdictionPolicyError = nil
+        do {
+            try await refreshJurisdictionPolicy()
+        } catch {
+            jurisdictionPolicyError = (error as? EusoTripAPIError)?.errorDescription
+                ?? error.localizedDescription
+        }
+        isResolvingJurisdictionPolicy = false
+    }
+
+    var jurisdictionPolicyReady: Bool {
+        guard let policy = jurisdictionPolicy,
+              let originCode = exactCountryCode(originCountry),
+              let destinationCode = exactCountryCode(destinationCountry) else {
+            return false
+        }
+        return policy.hasCompleteEvidenceEnvelope
+            && policy.mode.lowercased() == mode.rawValue
+            && policy.originCountry.uppercased() == originCode
+            && policy.destinationCountry.uppercased() == destinationCode
+    }
+
+    var jurisdictionPolicyBlockReason: String {
+        if isResolvingJurisdictionPolicy {
+            return "Checking current jurisdiction authority."
+        }
+        if let jurisdictionPolicyError, !jurisdictionPolicyError.isEmpty {
+            return jurisdictionPolicyError
+        }
+        guard let policy = jurisdictionPolicy else {
+            return "A current jurisdiction policy receipt is required before posting."
+        }
+        let reasons = (policy.reasonCodes ?? [])
+            .compactMap(EusoDisplayText.token)
+            .joined(separator: ", ")
+        if !reasons.isEmpty {
+            return "Country policy \(policy.resolutionState.displayName.lowercased()): \(reasons)."
+        }
+        return "The current country, mode, and cargo policy is not fully evidenced."
     }
 
     private func refreshIndustryAssessment(requireReviewAcknowledgement: Bool = true) async throws {
@@ -999,7 +1338,9 @@ final class PostLoadDraft: ObservableObject {
                 quantityUnit: classificationQuantityUnit,
                 temperatureMin: reeferTempLow,
                 temperatureMax: reeferTempHigh,
-                temperatureUnit: (reeferTempLow != nil || reeferTempHigh != nil) ? "F" : nil,
+                temperatureUnit: (reeferTempLow != nil || reeferTempHigh != nil)
+                    ? reeferTemperatureUnit.uppercased()
+                    : nil,
                 operationalFacts: facts.isEmpty ? nil : facts
             )
         )
@@ -1072,6 +1413,21 @@ final class PostLoadDraft: ObservableObject {
         isPosting = true; postError = nil
         do {
             try await refreshIndustryAssessment()
+            try await refreshJurisdictionPolicy()
+            guard let originCountryCode = exactCountryCode(originCountry),
+                  let destinationCountryCode = exactCountryCode(destinationCountry) else {
+                throw ValidationError.exactCountryRequired
+            }
+            guard let jurisdictionPolicyExpectation = jurisdictionPolicy?.commitExpectation else {
+                throw NSError(
+                    domain: "EusoTrip.JurisdictionPolicy",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "A current jurisdiction policy receipt is required before posting."]
+                )
+            }
+            let normalizedCurrency = currencyCode
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
             let iso = ISO8601DateFormatter()
             iso.formatOptions = [.withInternetDateTime]
             // Hit `shippers.create` directly with a strict Zod payload.
@@ -1087,6 +1443,10 @@ final class PostLoadDraft: ObservableObject {
             // shipper can't accidentally post UN-coded freight to a
             // non-hazmat catalyst.
             let resolvedHazmatAuth = hazmatAuthRequired || cargoType == .hazmat
+            // L09-1 · reefer band is only meaningful on the refrigerated
+            // path — matches composedNotes()'s `[REEFER]` gate so a dry-van
+            // post never ships a temperature band.
+            let isReefer = cargoType == .refrigerated
 
             struct In: Encodable {
                 let origin: String; let destination: String; let cargoType: String
@@ -1104,9 +1464,8 @@ final class PostLoadDraft: ObservableObject {
                 let packagingType: String?
                 let subsidiaryHazards: [String]?
                 let unNumber: String?; let hazmatClass: String?
-                let tempMin: Double?; let tempMax: Double?; let tempUnit: String?
-                let preCoolRequired: Bool?; let continuousMonitoring: Bool?
-                let rate: Double?; let weight: Double?; let notes: String?; let pickupDate: String?
+                let rate: Double?; let currency: String
+                let weight: Double?; let notes: String?; let pickupDate: String?
                 // `shippers.create` classifies against `quantity ?? weight`
                 // with `quantityUnit ?? weightUnit`. This wizard's cargo
                 // figure is a WEIGHT, so it travels as weight + weightUnit —
@@ -1114,8 +1473,9 @@ final class PostLoadDraft: ObservableObject {
                 // the server writes `quantityUnit` into the load's VOLUME unit
                 // column and a mass would be the wrong fact there.
                 let weightUnit: String?
-                let transportMode: String?
-                let originCountry: String?; let destinationCountry: String?
+                let transportMode: String
+                let originCountry: String; let destinationCountry: String
+                let jurisdictionPolicyExpectation: JurisdictionPolicyExpectation
                 let isCrossBorder: Bool?
                 let originLat: Double?; let originLng: Double?
                 let destLat:   Double?; let destLng:   Double?
@@ -1138,6 +1498,9 @@ final class PostLoadDraft: ObservableObject {
                 let minimumBid:           Double?
                 let targetRate:           Double?
                 let biddingDurationHours: Int?
+                let worldscalePct: Double?
+                let worldscaleFlat: Double?
+                let rateUnit: String
                 let equipmentType:        String?
                 // T-005 · canonical lock-in 2026-05-20:
                 // Server now receives the canonical TrailerCode + Vertical
@@ -1163,12 +1526,24 @@ final class PostLoadDraft: ObservableObject {
                 // append. Empty array elided to nil so older servers
                 // ignore the field.
                 let attachedDocuments:    [String]?
-                // T-011 · 2026-05-20 — ePOD lock flag. When true, EusoWallet
-                // holds settlement disbursement until the driver's POD
-                // capture passes the cryptographic chain-of-custody check
-                // at DELIVERED. Auto-true for cross-border / hazmat /
-                // rate > $5k / heavy-haul; shipper can override.
+                // T-011 · 2026-05-20 — ePOD evidence-lock request. The server's
+                // award and settlement policy decides whether verified delivery
+                // evidence is sufficient; this client flag never releases funds.
                 let ePodLockEnabled:      Bool?
+                // L09-1 · 2026-07-09 — reefer setpoint band (web PR #144:
+                // `shippers.create` now persists the temperature band).
+                // STRUCTURED fields alongside the existing `[REEFER]`
+                // composedNotes() line, not a replacement. Sent ONLY on the
+                // refrigerated cargo path (mirrors composedNotes()'s
+                // `cargoType == .refrigerated` gate); nil on every other path
+                // so a dry-van / hazmat / tanker post omits them. `tempUnit`
+                // is the explicit poster declaration; the server accepts F or C.
+                let tempMin:              Double?
+                let tempMax:              Double?
+                let tempUnit:             String?
+                let preCoolRequired:      Bool?
+                let continuousMonitoring: Bool?
+                let truckDetentionTerms: TruckDetentionNegotiatedTerms?
             }
             struct Out: Decodable {
                 let success: Bool; let id: Int; let loadNumber: String
@@ -1195,19 +1570,16 @@ final class PostLoadDraft: ObservableObject {
                     subsidiaryHazards: classification.wireSubsidiaryHazards,
                     unNumber: classification.wireUnNumber,
                     hazmatClass: classification.wireHazmatClass,
-                    tempMin: reeferTempLow,
-                    tempMax: reeferTempHigh,
-                    tempUnit: (reeferTempLow != nil || reeferTempHigh != nil) ? "F" : nil,
-                    preCoolRequired: preCoolRequired ? true : nil,
-                    continuousMonitoring: continuousMode ? true : nil,
                     rate: rate,
+                    currency: normalizedCurrency,
                     weight: weight,
                     notes: composedNotes().isEmpty ? nil : composedNotes(),
                     pickupDate: pickupDate.map { iso.string(from: $0) },
                     weightUnit: classificationQuantityUnit,
                     transportMode: mode.rawValue,
-                    originCountry: exactCountryCode(originCountry),
-                    destinationCountry: exactCountryCode(destinationCountry),
+                    originCountry: originCountryCode,
+                    destinationCountry: destinationCountryCode,
+                    jurisdictionPolicyExpectation: jurisdictionPolicyExpectation,
                     isCrossBorder: isCrossBorder ? true : nil,
                     originLat: originLat, originLng: originLng,
                     destLat:   destLat,   destLng:   destLng,
@@ -1228,6 +1600,9 @@ final class PostLoadDraft: ObservableObject {
                     minimumBid:            minimumBid,
                     targetRate:            targetRate,
                     biddingDurationHours:  biddingDurationHours > 0 ? biddingDurationHours : nil,
+                    worldscalePct:          rateUnit == "worldscale" ? rate : nil,
+                    worldscaleFlat:         rateUnit == "worldscale" ? worldscaleFlatReference : nil,
+                    rateUnit:               rateUnit,
                     equipmentType:         equipmentType.isEmpty ? nil : equipmentType,
                     trailer:               trailer?.rawValue,
                     vertical:              vertical?.rawValue,
@@ -1241,7 +1616,15 @@ final class PostLoadDraft: ObservableObject {
                             ? industryReviewAcknowledged
                             : nil,
                     attachedDocuments:     attachedDocuments.isEmpty ? nil : attachedDocuments.map(\.rawValue),
-                    ePodLockEnabled:       ePodLockEnabled ? true : nil
+                    ePodLockEnabled:       ePodLockEnabled ? true : nil,
+                    tempMin:               isReefer ? reeferTempLow  : nil,
+                    tempMax:               isReefer ? reeferTempHigh : nil,
+                    tempUnit:              isReefer ? reeferTemperatureUnit.uppercased() : nil,
+                    preCoolRequired:       isReefer ? preCoolRequired : nil,
+                    continuousMonitoring:  isReefer ? continuousMode : nil,
+                    truckDetentionTerms:   mode == .truck
+                        ? truckDetentionTermsDraft.negotiatedTerms
+                        : nil
                 )
             )
             postedLoadNumber = result.loadNumber
@@ -1272,7 +1655,7 @@ final class PostLoadDraft: ObservableObject {
             if !hz.isEmpty { lines.append("[HAZMAT] " + hz.joined(separator: " · ")) }
         }
         if cargoType == .refrigerated, let lo = reeferTempLow, let hi = reeferTempHigh {
-            var rf = ["Setpoint \(Int(lo))–\(Int(hi))°F"]
+            var rf = ["Setpoint \(Int(lo))-\(Int(hi))°\(reeferTemperatureUnit.uppercased())"]
             if preCoolRequired { rf.append("pre-cool required") }
             if continuousMode  { rf.append("continuous mode") }
             lines.append("[REEFER] " + rf.joined(separator: " · "))
@@ -1290,8 +1673,14 @@ final class PostLoadDraft: ObservableObject {
         // already accept this overflow pattern (see CARGO + STOPS).
         if mode == .rail, !reportingMarks.isEmpty || !aarClass.isEmpty {
             var parts: [String] = []
-            if !reportingMarks.isEmpty { parts.append("MARKS=\(reportingMarks)") }
-            if !aarClass.isEmpty        { parts.append("AAR=\(aarClass)") }
+            if !reportingMarks.isEmpty {
+                let key = laneUsesNorthAmericanRailIdentity ? "MARKS" : "OPERATOR_OR_WAGON_MARK"
+                parts.append("\(key)=\(reportingMarks)")
+            }
+            if !aarClass.isEmpty {
+                let key = laneUsesNorthAmericanRailIdentity ? "AAR" : "CAR_CLASS"
+                parts.append("\(key)=\(aarClass)")
+            }
             lines.append("[RAIL] " + parts.joined(separator: " · "))
         }
         if mode == .vessel,
@@ -1306,51 +1695,6 @@ final class PostLoadDraft: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
-    // MARK: - T-008 · FeeMultiplierEngine bridge (2026-05-20)
-    //
-    // The canonical fee engine (Services/FeeMultiplierEngine.swift)
-    // requires its own enum vocabulary (Country: 3 cases · TransportMode:
-    // 4 cases · Vertical · TrailerCode · Decimal distance / cycle days).
-    // PostLoadDraft holds the broader UI enums (Country: 6 cases · Mode:
-    // 3 cases · Double weight); this section bridges between them with
-    // a single computed `FeeComputationInput` the wizard's Step 3 pricing
-    // card reads. Unknown countries clamp to US so the engine never sees
-    // an unsupported case — broker rate sheets still resolve.
-
-    /// Canonical platform commission floor (5%). Read from the server
-    /// in a follow-up firing — for now a single source of truth here.
-    static let canonicalBaseRate: Decimal = 0.05
-
-    /// Best-effort posting-cycle window. Until `shipper.lastPostedOnLane`
-    /// lands as a server endpoint, default to 365 (one-off) so the cycle
-    /// dampener applies the highest multiplier (1.10). Repeat shippers
-    /// override this when the server starts returning the value.
-    var shipperPostingCycleDays: Int { 365 }
-
-    /// Map the wizard's 6-case Country enum to the engine's 3-case enum.
-    /// EU / UK / Asia clamp to US so the engine has a defined multiplier
-    /// — refinement tracked when ROW lanes ship. Return type uses the
-    /// `FeeCountry` typealias to escape `PostLoadDraft.Country` shadowing.
-    private func canonicalCountry(_ c: PostLoadDraft.Country) -> FeeCountry {
-        switch c {
-        case .US: return .US
-        case .MX: return .MX
-        case .CA: return .CA
-        case .EU, .UK, .Asia: return .US   // fallback until engine grows ROW coverage
-        }
-    }
-
-    /// Map the wizard's 3-case Mode enum to the engine's 4-case TransportMode.
-    /// `barge` and `intermodal` come from the canonical TransportMode but
-    /// the wizard doesn't expose them yet.
-    private func canonicalMode(_ m: PostLoadDraft.Mode) -> FeeTransportMode {
-        switch m {
-        case .truck:  return .truck
-        case .rail:   return .rail
-        case .vessel: return .vessel
-        }
-    }
-
     /// Derive isHazmat from the strongest available signal: explicit cargo
     /// type, the trailer's intrinsic hazmat eligibility, or the vertical.
     var isHazmatComputed: Bool {
@@ -1361,100 +1705,24 @@ final class PostLoadDraft: ObservableObject {
         return false
     }
 
-    /// Great-circle distance in miles between origin/destination coordinates.
-    /// Returns 0 when either endpoint is unset — the engine treats 0 as
-    /// "drayage" tier (highest distance multiplier).
-    var distanceMiles: Decimal {
-        guard let oLat = originLat, let oLng = originLng,
-              let dLat = destLat,   let dLng = destLng else { return 0 }
-        let r: Double = 3959   // Earth radius, statute miles
-        let dLatR = (dLat - oLat) * .pi / 180
-        let dLngR = (dLng - oLng) * .pi / 180
-        let a = sin(dLatR / 2) * sin(dLatR / 2)
-              + cos(oLat * .pi / 180) * cos(dLat * .pi / 180)
-              * sin(dLngR / 2) * sin(dLngR / 2)
-        let c = 2 * atan2(sqrt(a), sqrt(1 - a))
-        return Decimal(r * c)
-    }
-
-    /// Build a complete `FeeComputationInput` from the current draft. Returns
-    /// nil when the canonical inputs aren't ready yet (no trailer or vertical
-    /// picked) so the pricing card can render its empty state instead of
-    /// computing a fee against `.dryVan / .generalFreight` defaults.
-    var feeInputs: FeeComputationInput? {
-        guard let t = trailer else { return nil }
-        let v = vertical ?? t.defaultVertical
-        return FeeComputationInput(
-            baseRate: Self.canonicalBaseRate,
-            originCountry: canonicalCountry(originCountry),
-            destinationCountry: canonicalCountry(destinationCountry),
-            vertical: v,
-            trailer: t,
-            mode: canonicalMode(mode),
-            isHazmat: isHazmatComputed,
-            distanceMiles: distanceMiles,
-            shipperPostingCycleDays: shipperPostingCycleDays,
-            isCrossBorder: isCrossBorder,
-        )
-    }
-
-    /// Convenience — invokes the engine when `feeInputs` is ready.
-    var feeBreakdown: FeeBreakdown? {
-        guard let inputs = feeInputs else { return nil }
-        return FeeMultiplierEngine.compute(inputs)
-    }
-
-    // MARK: - T-009 · Document requirements (2026-05-20)
-
-    /// Full required-document list for the current draft, derived from
-    /// `DocumentRequirements.forShipment(vertical:isCrossBorder:)`. Returns
-    /// an empty list when no vertical is picked yet (Step 2 still pending).
-    var requiredDocuments: [DocumentRequirement] {
-        guard let v = vertical else { return [] }
-        return DocumentRequirements.forShipment(vertical: v, isCrossBorder: isCrossBorder)
-    }
-
-    /// Documents whose `blocking == true` and whose `requiredAt` is
-    /// DRAFT or POSTED — i.e., documents the wizard must enforce BEFORE
-    /// the shipper hits Post. Later-state blocking docs (LOADED /
-    /// DELIVERED) are tracked on the load row and enforced by the FSM
-    /// guard when the driver / catalyst attempts those transitions.
-    var preFlightBlockingDocs: [DocumentRequirement] {
-        requiredDocuments.filter { req in
-            guard req.blocking else { return false }
-            return req.requiredAt == .draft || req.requiredAt == .posted
-        }
-    }
-
-    /// True when every pre-flight blocking document is in `attachedDocuments`.
-    /// Step 4 disables the Post button while false.
-    var canPostMarketplace: Bool {
-        for req in preFlightBlockingDocs where !attachedDocuments.contains(req.document) {
-            return false
-        }
-        return true
-    }
-
     // MARK: - T-011 · ePOD lock (2026-05-20)
     //
-    // ePOD lock = settlement disbursement waits for cryptographically-
-    // verified proof of delivery before EusoWallet releases funds. Auto-
-    // enabled for high-risk lanes per the canonical spec: cross-border
-    // (customs fraud risk), hazmat (regulatory compliance), high-value
-    // (rate > $5k → escrow protection), heavy haul (permits + escort
-    // verification). Shipper can override by toggling on Step 4 (the
-    // override surfaces a banner).
+    // ePOD lock requests verified delivery evidence from the server-owned
+    // award and settlement policy. Auto-enabled for product conditions that
+    // require stronger delivery evidence:
+    // cross-border, dangerous goods, and heavy haul. Monetary thresholds are
+    // intentionally absent because an amount has no comparable meaning without
+    // a server-owned currency, FX date, and risk policy.
 
     /// User override — when nil, auto-derive from `requiresEpodLock`.
     /// When set, takes precedence (true = force on, false = force off).
     @Published var ePodLockOverride: Bool? = nil
 
-    /// True when this load's risk profile triggers an automatic ePOD
-    /// lock per the canonical thresholds.
+    /// True when this load's declared product profile requires an automatic
+    /// lock. Monetary risk is resolved separately by server policy.
     var requiresEpodLock: Bool {
         if isCrossBorder { return true }
         if isHazmatComputed { return true }
-        if let r = rate, r > 5000 { return true }
         if vertical == .heavyHaulSpecialized { return true }
         return false
     }
