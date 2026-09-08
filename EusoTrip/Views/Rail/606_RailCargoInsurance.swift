@@ -425,6 +425,8 @@ struct RailCargoInsurance_606: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(vm.c.insuredValue).font(.system(size: 30, weight: .bold)).monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.64)
                     Text("insured value · per-load").font(.system(size: 11)).foregroundColor(ink.sub)
                 }
                 Spacer()

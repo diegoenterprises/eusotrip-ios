@@ -501,7 +501,7 @@ struct ShipperCargoInsurance: View {
         } else if st == "active" {
             badgeText("ACTIVE", Brand.success)
         } else {
-            badgeText((p.status ?? "-").uppercased(), palette.textTertiary)
+            badgeText(EusoDisplayText.token(p.status)?.uppercased() ?? "STATUS UNAVAILABLE", palette.textTertiary)
         }
     }
 
@@ -694,7 +694,7 @@ struct ShipperCargoInsurance: View {
         case "active":  badgeText("ACTIVE", Brand.success)
         case "expired": badgeText("EXPIRED", Brand.danger)
         case "claimed": badgeText("CLAIMED", Brand.warning)
-        default:        badgeText((p.status ?? "-").uppercased(), palette.textTertiary)
+        default:        badgeText(EusoDisplayText.token(p.status)?.uppercased() ?? "STATUS UNAVAILABLE", palette.textTertiary)
         }
     }
 
@@ -750,7 +750,7 @@ struct ShipperCargoInsurance: View {
         case "hazmat_class7": return "Hazmat · Class 7 radioactive"
         case "hazmat_other":  return "Hazmat · other classes"
         case "oil_gas":       return "Oil & gas"
-        default: return category.replacingOccurrences(of: "_", with: " ").capitalized
+        default: return EusoDisplayText.token(category) ?? "Cargo category unavailable"
         }
     }
 
@@ -927,7 +927,7 @@ struct ShipperCargoInsurance: View {
         case "physical_damage": return "Physical Damage"
         case "reefer_breakdown": return "Reefer Breakdown"
         case "trailer_interchange": return "Trailer Interchange"
-        default: return t.replacingOccurrences(of: "_", with: " ").capitalized
+        default: return EusoDisplayText.token(t) ?? "Insurance type unavailable"
         }
     }
 
@@ -993,7 +993,7 @@ private enum PerLoadCommodity {
         ("hazmat_radioactive", "Hazmat · Radioactive"),
     ]
     static func label(_ key: String) -> String {
-        all.first { $0.key == key }?.label ?? key.replacingOccurrences(of: "_", with: " ").capitalized
+        all.first { $0.key == key }?.label ?? EusoDisplayText.token(key) ?? "Insurance option unavailable"
     }
 }
 
@@ -1176,7 +1176,7 @@ private struct PerLoadQuoteSheet: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(l.status.replacingOccurrences(of: "_", with: " ").uppercased())
+                    Text(EusoDisplayText.token(l.status)?.uppercased() ?? "STATUS UNAVAILABLE")
                         .font(.system(size: 8, weight: .bold)).tracking(0.5)
                         .foregroundStyle(Brand.info)
                     if let r = l.rate, r > 0 {
