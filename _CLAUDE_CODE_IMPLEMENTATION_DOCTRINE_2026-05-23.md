@@ -103,7 +103,7 @@ ENGINEERING LAW (every fire · no exceptions):
     Technologies; Driver Michael Eusorone (ME)/Eusotrans LLC USDOT 3 194 882; Catalyst Aurora
     Freight Lines; Dispatcher Renée Marquette (RM). Shipper-of-record on per-load views = DU.
     Load IDs LD-/RAIL-/VES-YYMMDD-XXXXX. ZERO retired names (Marcus*, Sera/Halvorsen, Halberd,
-    Walmart, Justice Gambardella/Lange, JG-/JGX-, Living Codex) and ZERO banned emoji in any
+    Walmart, the founder's personal names, JG-/JGX-, Living Codex) and ZERO banned emoji in any
     shipped string. Sole author Mike "Diego" Usoro / Eusorone Technologies, Inc. — no AI /
     Co-Authored-By attribution in code, comments, or commits.
   • BACKEND COHERENCE: one load = one DB row; shipper/catalyst/dispatcher/driver vantages and

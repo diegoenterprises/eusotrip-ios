@@ -75,7 +75,7 @@ struct HandoffPayload: Codable, Equatable {
     let did: String
     /// Driver display name — first-name only so we don't leak the
     /// driver's full name to whatever wrist happens to be scanning
-    /// nearby. "Justice" is enough for a dockhand to confirm.
+    /// nearby. "Diego" is enough for a dockhand to confirm.
     let dn: String?
     /// Active load displayId ("LD-24421"), nil if the driver is
     /// deadheading.
