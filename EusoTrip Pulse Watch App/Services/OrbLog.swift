@@ -48,7 +48,7 @@ final class OrbLogBuffer: ObservableObject {
     func clear() { events.removeAll() }
 
     /// JSON dump for the Copy Diag button. Encodes to a compact payload
-    /// the user can email to support (a.lynngambardella@gmail.com).
+    /// the user can email to support (diego@eusorone.com).
     func jsonDump() -> String {
         struct Row: Encodable { let at: String; let level: String; let msg: String }
         let f = ISO8601DateFormatter()
