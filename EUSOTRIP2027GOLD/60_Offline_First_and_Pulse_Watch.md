@@ -329,7 +329,7 @@ Applies to every tappable surface: HOS status chips, load-accept button, OutboxS
 - Per-lane outbox depth.
 - Last error.
 
-"Copy Diag" button serializes above into JSON `DiagBundle`, writes to iPhone pasteboard via WCSession — driver can email to support (a.lynngambardella@gmail.com) without wiring Console.app entitlements on wrist. How we close support loop without asking driver for sysdiagnose.
+"Copy Diag" button serializes above into JSON `DiagBundle`, writes to iPhone pasteboard via WCSession — driver can email to support (diego@eusorone.com) without wiring Console.app entitlements on wrist. How we close support loop without asking driver for sysdiagnose.
 
 DebugHealthView gated to DEBUG / TestFlight only — never shipped to App Store production.
 
