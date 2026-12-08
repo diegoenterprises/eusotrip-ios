@@ -214,7 +214,7 @@ struct DebugHealthView: View {
            let str = String(data: data, encoding: .utf8) {
             // watchOS has no UIPasteboard — forward to the phone via
             // WCSession so the driver can paste on iPhone and email
-            // support (a.lynngambardella@gmail.com).
+            // support (diego@eusorone.com).
             let payload: [String: Any] = [
                 "op": "debug.diag",
                 "payload": str,
