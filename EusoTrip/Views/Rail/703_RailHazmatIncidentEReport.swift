@@ -156,8 +156,22 @@ private struct RailHazmatIncidentReportBody: View {
         permits.first { ($0.status ?? "").lowercased() == "active" } ?? permits.first
     }
 
+    /// The EusoTrip record for THIS incident only: same notes and location as
+    /// the flagged inspection, recorded at or after it. A record from another
+    /// incident never fills this screen's status. Saving a record here is
+    /// "Recorded in EusoTrip"; nothing in this feed is evidence of a PHMSA
+    /// filing, so "Filed with PHMSA" is never shown from it.
     private var lastFiledReport: IncidentReportRow703? {
-        incidents.sorted { (Self.date($0.filedAt) ?? .distantPast) > (Self.date($1.filedAt) ?? .distantPast) }.first
+        guard let i = incident else { return nil }
+        let since = Self.date(i.date) ?? .distantPast
+        return incidents
+            .filter { r in
+                (r.description ?? "") == (i.notes ?? "") &&
+                (r.location ?? "") == (i.location ?? "") &&
+                (Self.date(r.filedAt) ?? .distantPast) >= since
+            }
+            .sorted { (Self.date($0.filedAt) ?? .distantPast) > (Self.date($1.filedAt) ?? .distantPast) }
+            .first
     }
 
     private var facts: IncidentFacts703 {
@@ -200,7 +214,7 @@ private struct RailHazmatIncidentReportBody: View {
                 } else if incident == nil {
                     EusoEmptyState(systemImage: "checkmark.shield",
                                    title: "No hazmat incident on file",
-                                   subtitle: "A reportable release opens this filing gate the moment a failed hazmat inspection is recorded. Nothing on file requires a 49 CFR 171.16 report.")
+                                   subtitle: "A reportable release opens this filing gate the moment a failed hazmat inspection is recorded. No failed hazmat inspection is on file.")
                     triBand
                     emergencyLineCard
                 } else {
@@ -217,17 +231,17 @@ private struct RailHazmatIncidentReportBody: View {
             .padding(.top, Space.s5)
         }
         .task { await reload() }
-        .refreshable { await reload() }
+        .eusoRefreshable { await reload() }
         .alert("Written report can't be filed from this device", isPresented: $showFileNotice) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("EusoTrip can't submit the written DOT Form 5800.1 for this incident. The immediate telephonic notification still works — dial the emergency line below, and file the written report with PHMSA within 30 days of the release.")
+            Text("EusoTrip can't submit the written DOT Form 5800.1 for this incident. The immediate telephonic notification still works — dial the emergency line below, and file the written report with PHMSA within 30 days of discovering the incident.")
         }
-        .alert("File a 49 CFR 171.16 incident record?", isPresented: $showRecordConfirm) {
-            Button("File incident", role: .destructive) { Task { await fileIncident() } }
+        .alert("Record this incident in EusoTrip?", isPresented: $showRecordConfirm) {
+            Button("Record in EusoTrip", role: .destructive) { Task { await fileIncident() } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This creates a permanent, immutable incident record for the flagged hazmat car. It can't be edited or removed after filing. Confirm the details are correct.")
+            Text("This saves a permanent incident record in EusoTrip for the flagged hazmat car. It does not file DOT Form 5800.1 with PHMSA. The record can't be edited or removed.")
         }
         .sheet(isPresented: $showNrcSheet) {
             VStack(alignment: .leading, spacing: Space.s3) {
@@ -250,12 +264,12 @@ private struct RailHazmatIncidentReportBody: View {
 
     private var eyebrowRow: some View {
         HStack(spacing: 0) {
-            Text("✦ RAIL ENGINEER · HAZMAT INCIDENT")
-                .font(.system(size: 9, weight: .heavy)).tracking(1.0)
+            EusoTripEyebrow(verbatim: "RAIL ENGINEER · HAZMAT INCIDENT")
+                .font(.system(size: 11, weight: .bold)).tracking(1.0)
                 .foregroundStyle(LinearGradient.primary)
             Spacer(minLength: 8)
             Text("49 CFR 171.16")
-                .font(.system(size: 9, weight: .heavy)).tracking(1.0)
+                .font(.system(size: 11, weight: .bold)).tracking(1.0)
                 .foregroundStyle(palette.textTertiary)
         }
         .padding(.horizontal, 20).padding(.top, Space.s4)
@@ -286,7 +300,7 @@ private struct RailHazmatIncidentReportBody: View {
     }
 
     private func chip(_ t: String, _ c: Color) -> some View {
-        Text(t).font(.system(size: 10, weight: .heavy)).foregroundStyle(c)
+        Text(t).font(.system(size: 12, weight: .bold)).foregroundStyle(c)
             .padding(.horizontal, 12).frame(height: 26)
             .background(Capsule().fill(palette.bgCardSoft))
             .overlay(Capsule().strokeBorder(palette.borderFaint))
@@ -300,7 +314,7 @@ private struct RailHazmatIncidentReportBody: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("HAZMAT INCIDENT · REPORTABLE · 49 CFR 171.16")
-                    .font(.system(size: 9, weight: .heavy)).tracking(0.7)
+                    .font(.system(size: 11, weight: .bold)).tracking(0.7)
                     .foregroundStyle(Brand.danger)
                 Spacer()
             }
@@ -325,13 +339,13 @@ private struct RailHazmatIncidentReportBody: View {
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
                     Text("\(regimes[regime].2) CALL")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(palette.textTertiary)
                     Text(lastFiledReport?.nrcNotificationNumber ?? "—")
                         .font(.system(size: 16, weight: .heavy)).monospacedDigit()
                         .foregroundStyle(lastFiledReport?.nrcNotified == true ? Brand.success : Brand.warning)
                     Text(lastFiledReport?.nrcNotified == true ? "notified" : "awaiting call confirmation")
-                        .font(.system(size: 9, weight: .heavy))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(lastFiledReport?.nrcNotified == true ? Brand.success : Brand.warning)
                         .multilineTextAlignment(.trailing)
                 }
@@ -347,11 +361,11 @@ private struct RailHazmatIncidentReportBody: View {
     private var gateHeader: some View {
         HStack {
             Text("FILING GATE · TWO STEPS")
-                .font(.system(size: 9, weight: .heavy)).tracking(0.8)
+                .font(.system(size: 11, weight: .bold)).tracking(0.8)
                 .foregroundStyle(palette.textTertiary)
             Spacer()
             Text("PHMSA")
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(palette.textSecondary)
         }
     }
@@ -368,11 +382,11 @@ private struct RailHazmatIncidentReportBody: View {
                     done: notified)
             Divider().overlay(palette.borderFaint)
             gateRow(step: "2",
-                    title: "DOT Form 5800.1 written",
-                    caption: "detailed incident report · due within 30 days of release",
-                    status: filed ? "FILED" : "NOT FILED",
-                    color: filed ? Brand.success : Brand.danger,
-                    done: filed)
+                    title: "DOT Form 5800.1 with PHMSA",
+                    caption: filed ? "Recorded in EusoTrip · PHMSA filing not verified · due within 30 days of discovery" : "Due within 30 days of discovery · not filed from EusoTrip",
+                    status: filed ? "RECORDED IN EUSOTRIP" : "NOT RECORDED",
+                    color: Brand.warning,
+                    done: false)
         }
         .padding(.horizontal, 16)
         .background(palette.bgCard)
@@ -387,7 +401,7 @@ private struct RailHazmatIncidentReportBody: View {
             ZStack {
                 Circle().fill(color.opacity(0.14)).frame(width: 30, height: 30)
                 if done {
-                    Image(systemName: "checkmark")
+                    EusoSymbol("checkmark", size: 13)
                         .font(.system(size: 13, weight: .heavy)).foregroundStyle(color)
                 } else {
                     Text(step).font(.system(size: 13, weight: .heavy)).foregroundStyle(color)
@@ -402,7 +416,7 @@ private struct RailHazmatIncidentReportBody: View {
             }
             Spacer()
             Text(status)
-                .font(.system(size: 9, weight: .heavy)).tracking(0.3)
+                .font(.system(size: 11, weight: .bold)).tracking(0.3)
                 .foregroundStyle(color)
                 .multilineTextAlignment(.trailing)
         }
@@ -412,11 +426,11 @@ private struct RailHazmatIncidentReportBody: View {
     private var factsHeader: some View {
         HStack {
             Text("INCIDENT FACTS · 49 CFR 171.16")
-                .font(.system(size: 9, weight: .heavy)).tracking(0.8)
+                .font(.system(size: 11, weight: .bold)).tracking(0.8)
                 .foregroundStyle(palette.textTertiary)
             Spacer()
             Text("from records on file")
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(palette.textSecondary)
         }
     }
@@ -453,7 +467,7 @@ private struct RailHazmatIncidentReportBody: View {
     private var emergencyLineCard: some View {
         Button(action: dial) {
             HStack(spacing: 12) {
-                Image(systemName: "phone.fill")
+                EusoSymbol("phone.fill", size: 15)
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(Brand.danger)
                 VStack(alignment: .leading, spacing: 2) {
@@ -465,7 +479,7 @@ private struct RailHazmatIncidentReportBody: View {
                         .foregroundStyle(palette.textSecondary)
                 }
                 Spacer()
-                Image(systemName: "chevron.right")
+                EusoSymbol("chevron.right", size: 12)
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(palette.textTertiary)
             }
@@ -482,8 +496,8 @@ private struct RailHazmatIncidentReportBody: View {
         HStack(spacing: 8) {
             ForEach(0..<3, id: \.self) { i in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(regimes[i].0).font(.system(size: 8, weight: .heavy)).tracking(0.3)
-                    Text(regimes[i].1).font(.system(size: 9, weight: .heavy))
+                    Text(regimes[i].0).font(.system(size: 11, weight: .bold)).tracking(0.3)
+                    Text(regimes[i].1).font(.system(size: 11, weight: .bold))
                 }
                 .foregroundStyle(i == regime ? Brand.blue : palette.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -505,8 +519,8 @@ private struct RailHazmatIncidentReportBody: View {
         }
         if !incidents.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Text("FILED 171.16 INCIDENTS")
-                    .font(.system(size: 9, weight: .heavy)).tracking(1.0).foregroundStyle(palette.textTertiary)
+                Text("INCIDENTS RECORDED IN EUSOTRIP")
+                    .font(.system(size: 11, weight: .bold)).tracking(1.0).foregroundStyle(palette.textTertiary)
                 ForEach(incidents.prefix(4)) { inc in
                     HStack(spacing: 8) {
                         Circle().fill(inc.nrcNotified == true ? Brand.success : Brand.warning).frame(width: 7, height: 7)
@@ -514,12 +528,12 @@ private struct RailHazmatIncidentReportBody: View {
                             .font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(palette.textSecondary).lineLimit(1)
                         Spacer(minLength: 0)
                         if inc.nrcNotified == true {
-                            Text("NRC ✓").font(.system(size: 9, weight: .heavy)).foregroundStyle(Brand.success)
+                            Text("NRC ✓").font(.system(size: 11, weight: .bold)).foregroundStyle(Brand.success)
                         } else {
                             Button {
                                 nrcTargetId = Int(inc.id.replacingOccurrences(of: "rhi_", with: "")); showNrcSheet = true
                             } label: {
-                                Text("LOG NRC").font(.system(size: 9, weight: .heavy)).foregroundStyle(Brand.blue)
+                                Text("LOG NRC").font(.system(size: 11, weight: .bold)).foregroundStyle(Brand.blue)
                             }.buttonStyle(.plain)
                         }
                     }
@@ -528,7 +542,7 @@ private struct RailHazmatIncidentReportBody: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         HStack(spacing: Space.s3) {
-            CTAButton(title: filing ? "Filing…" : "Record 171.16 incident", action: { showRecordConfirm = true })
+            CTAButton(title: filing ? "Recording…" : "Record in EusoTrip", action: { showRecordConfirm = true })
                 .frame(maxWidth: .infinity)
                 .disabled(filing || topHazmatInspection == nil)
             Button(action: dial) {
@@ -604,13 +618,13 @@ private struct RailHazmatIncidentReportBody: View {
                     description: ctx?.notes ?? "Rail hazmat incident recorded from field per 49 CFR 171.16."
                 ))
             if out.success == true {
-                fileMessage = "171.16 incident record filed (\(out.incidentId ?? "recorded")). Now log the NRC call reference below."
+                fileMessage = "Recorded in EusoTrip (\(out.incidentId ?? "record saved")). This is not a PHMSA filing. Log the NRC call reference below."
                 await reload()
             } else {
-                fileMessage = "The incident record didn't file. Try again."
+                fileMessage = "The incident record wasn't saved. Try again."
             }
         } catch {
-            fileMessage = "The incident record didn't file. Check your connection and try again."
+            fileMessage = "The save wasn't confirmed. Refresh to check whether the record exists before you try again."
         }
     }
 
