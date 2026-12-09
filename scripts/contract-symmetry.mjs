@@ -23,6 +23,7 @@
  * USAGE (from the iOS repo root, web repo as a sibling):
  *   node Scripts/contract-symmetry.mjs
  *   node Scripts/contract-symmetry.mjs --ios=. --web=../eusoronetechnologiesinc
+ *   CONTRACT_WEB_ROOT=/path/to/web node Scripts/contract-symmetry.mjs
  *   node Scripts/contract-symmetry.mjs --json     # machine-readable
  * Exit code: 0 = no hard mismatches, 1 = at least one TYPE/UNKNOWN-FIELD
  * mismatch (CI gate). Lower-confidence notes never fail the build.
@@ -37,9 +38,27 @@ const arg = (k, d) => {
 const JSON_OUT = process.argv.includes("--json");
 const SUMMARY = process.argv.includes("--summary"); // id-field drift census
 const IOS_ROOT = path.resolve(arg("ios", "."));
-const WEB_ROOT = path.resolve(arg("web", path.join(IOS_ROOT, "..", "eusoronetechnologiesinc")));
+const HARDENING_WEB_ROOT = path.join(process.env.HOME || "", "_codex_rios_hardening");
+const SIBLING_WEB_ROOT = path.join(IOS_ROOT, "..", "eusoronetechnologiesinc");
+const defaultWebRoot = fs.existsSync(
+  path.join(HARDENING_WEB_ROOT, "frontend", "server", "routers"),
+)
+  ? HARDENING_WEB_ROOT
+  : SIBLING_WEB_ROOT;
+const WEB_ROOT = path.resolve(
+  arg("web", process.env.CONTRACT_WEB_ROOT || defaultWebRoot),
+);
 const ROUTERS_DIR = path.join(WEB_ROOT, "frontend", "server", "routers");
 const IOS_SRC = path.join(IOS_ROOT, "EusoTrip");
+
+if (!fs.existsSync(IOS_SRC)) {
+  console.error(`iOS source root not found: ${IOS_SRC}`);
+  process.exit(2);
+}
+if (!fs.existsSync(ROUTERS_DIR)) {
+  console.error(`Backend router root not found: ${ROUTERS_DIR}`);
+  process.exit(2);
+}
 
 // ── type categories ────────────────────────────────────────────────────────
 const swiftCat = (t) => {
@@ -51,12 +70,17 @@ const swiftCat = (t) => {
   if (/^Bool$/.test(s)) return "boolean";
   return "other"; // enums/structs/Date/etc — don't flag (too ambiguous)
 };
-const zodCat = (base) => {
+const zodCat = (base, expression = "") => {
   if (base === "string") return "string";
   if (base === "number") return "number";
   if (base === "boolean") return "boolean";
   if (base === "array") return "array";
-  if (base === "enum" || base === "literal" || base === "nativeEnum") return "string";
+  if (base === "literal") {
+    if (/z\.literal\(\s*(?:true|false)\s*\)/.test(expression)) return "boolean";
+    if (/z\.literal\(\s*-?\d+(?:\.\d+)?\s*\)/.test(expression)) return "number";
+    return "string";
+  }
+  if (base === "enum" || base === "nativeEnum") return "string";
   if (base === "object" || base === "record") return "object";
   if (base === "coerce") return "coerce"; // z.coerce.* accepts string|number — never flag
   return "other"; // union/any/unknown/lazy/instanceof — don't flag
@@ -177,7 +201,7 @@ function parseZod() {
           continue;
         }
         const opt = /\.optional\(|\.nullish\(|\.nullable\(|\.default\(/.test(line);
-        fields[fm[1]] = { cat: zodCat(fm[2]), optional: opt };
+        fields[fm[1]] = { cat: zodCat(fm[2], line), optional: opt };
       }
       byProc[key] = { fields, strict, passthrough, partial, merged };
     }
@@ -220,6 +244,7 @@ function summarize() {
   if (JSON_OUT) { console.log(JSON.stringify(rows, null, 2)); return; }
   const C = { red: "\x1b[31m", yel: "\x1b[33m", grn: "\x1b[32m", dim: "\x1b[2m", rst: "\x1b[0m", b: "\x1b[1m" };
   console.log(`${C.b}id-field type-drift census${C.rst}  (iOS String/Int  vs  server z.string/number/coerce)\n`);
+  console.log(`${C.dim}iOS=${IOS_ROOT}  web=${WEB_ROOT}${C.rst}\n`);
   console.log(`${C.dim}field                iOS S/I        server str/num/coerce   verdict${C.rst}`);
   let atRisk = 0;
   for (const r of rows) {
@@ -287,7 +312,13 @@ for (const [proc, c] of Object.entries(ios)) {
 
 // ── report ────────────────────────────────────────────────────────────────
 if (JSON_OUT) {
-  console.log(JSON.stringify({ checked: Object.keys(ios).length, mismatches: mism, notes }, null, 2));
+  console.log(JSON.stringify({
+    checked: Object.keys(ios).length,
+    webRoot: WEB_ROOT,
+    routersDir: ROUTERS_DIR,
+    mismatches: mism,
+    notes,
+  }, null, 2));
 } else {
   const C = { red: "\x1b[31m", yel: "\x1b[33m", grn: "\x1b[32m", dim: "\x1b[2m", rst: "\x1b[0m", b: "\x1b[1m" };
   console.log(`${C.b}contract-symmetry${C.rst}  iOS=${path.relative(process.cwd(), IOS_ROOT) || "."}  web=${path.relative(process.cwd(), WEB_ROOT)}`);
@@ -300,4 +331,6 @@ if (JSON_OUT) {
   }
   console.log(`\n${C.dim}Limits: top-level scalar fields only; matches by <routerFile>.<proc>; nested/named/union schemas skipped (shown as notes). Precision-biased — clean-parse mismatches only.${C.rst}`);
 }
-process.exit(mism.length > 0 ? 1 : 0);
+// Let stdout drain before Node exits. `process.exit()` can truncate the JSON
+// report when a large contract census is consumed through a pipe or CI runner.
+process.exitCode = mism.length > 0 ? 1 : 0;
