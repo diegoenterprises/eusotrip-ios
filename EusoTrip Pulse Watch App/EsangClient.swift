@@ -64,7 +64,7 @@ enum EsangError: LocalizedError {
         case .notConnected:            return "No connection — queued for when you're back online."
         case .server(let s, _):        return "Esang error (\(s))."
         case .decoding(let msg):       return "Bad response: \(msg)"
-        case .audioRouteUnavailable:   return "Microphone busy — try again in a moment."
+        case .audioRouteUnavailable:   return "Voice input is unavailable. Try again."
         }
     }
 }

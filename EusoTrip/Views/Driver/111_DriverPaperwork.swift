@@ -837,7 +837,7 @@ struct DriverPaperwork: View {
         } else if let err = lifecycle.lastError {
             actionError = "Couldn't submit: \((err as NSError).localizedDescription)"
         } else {
-            actionError = "Couldn't submit the BOL. Please try again."
+            actionError = "BOL submission not confirmed. Check the load status before you submit the BOL again."
         }
     }
 }

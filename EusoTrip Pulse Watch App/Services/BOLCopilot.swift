@@ -159,7 +159,7 @@ final class BOLCopilot: ObservableObject {
             guard let self else { return }
             if self.isScanRequestInFlight {
                 self.isScanRequestInFlight = false
-                self.lastError = "Phone didn't respond — try again."
+                self.lastError = "No scan result yet. Check your iPhone."
             }
         }
     }

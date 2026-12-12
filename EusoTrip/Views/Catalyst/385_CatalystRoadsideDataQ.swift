@@ -820,7 +820,7 @@ private struct FileDataQSheet: View {
                 submittedOK = true
                 onFiled()
             } else {
-                actionError = "The filing did not persist. Please try again."
+                actionError = "Filing not confirmed. Check the filing status before you submit it again."
             }
         } catch {
             actionError = "Filing failed: \(error.localizedDescription)"

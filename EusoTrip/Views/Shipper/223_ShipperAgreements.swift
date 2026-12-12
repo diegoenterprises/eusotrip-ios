@@ -1634,12 +1634,12 @@ struct ShipperAgreementDetailSheet: View {
                                 signSubmitError = nil
                                 signSubmitConfirmed = true
                             } else {
-                                signSubmitError = "Signature was not recorded. Please try again."
+                                signSubmitError = "Signature not confirmed. Check the agreement before you sign again."
                             }
                         } catch {
                             signSubmitError =
                                 (error as? EusoTripAPIError)?.errorDescription
-                                ?? "Couldn't submit signature. Please try again."
+                                ?? "Signature not confirmed. Check the agreement before you sign again."
                         }
                     }
                 }

@@ -508,7 +508,7 @@ struct MaritimeCertSheet: View {
             result = r
             onAttached?(r)
         } catch let e as LocalizedError {
-            submitError = e.errorDescription ?? "Attach failed. Please try again."
+            submitError = e.errorDescription ?? "Certificate attachment not confirmed. Check the record before you attach the certificate again."
         } catch {
             submitError = error.localizedDescription
         }

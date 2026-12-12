@@ -511,7 +511,7 @@ final class EsangSession: ObservableObject {
                 }
             }
         } catch EsangError.audioRouteUnavailable {
-            fail("Microphone busy — try again in a moment.", kind: .micHardware)
+            fail("Voice input is unavailable. Try again.", kind: .micHardware)
             teardownAudio()
             DrivingSessionManager.shared.resumeAfterVoice()
         } catch {

@@ -184,7 +184,7 @@ final class ProximityHandoff: ObservableObject {
         lastPayload = payload
 
         guard let data = encode(payload) else {
-            state = .error("Encode failed.")
+            state = .error("The handoff could not start.")
             return
         }
         controller?.start(advertising: data,

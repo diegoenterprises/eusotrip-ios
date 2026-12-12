@@ -50,9 +50,9 @@ struct ShipperLoadEntry: TimelineEntry {
     static let placeholder = ShipperLoadEntry(
         date: Date(),
         loadNumber: "—",
-        stageLabel: "Idle",
+        stageLabel: "No data",
         stageIndex: 0,
-        laneSummary: "Sign in to see your active load.",
+        laneSummary: "Check loads in EusoTrip.",
         etaSeconds: nil,
         distanceRemainingMi: nil,
         alerting: false

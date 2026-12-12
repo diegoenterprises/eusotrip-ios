@@ -1496,7 +1496,7 @@ private struct RequestCOISheet: View {
                 onRequested(result)
                 dismiss()
             } else {
-                errorText = "Request did not complete. Please try again."
+                errorText = "Certificate request not confirmed. Check the request status before you submit it again."
             }
         } catch {
             errorText = error.localizedDescription
