@@ -1534,7 +1534,7 @@ private struct CL350PodSheet: View {
                             Text("RECEIVER SIGNATURE")
                                 .font(.system(size: 9, weight: .heavy)).kerning(0.8)
                                 .foregroundStyle(palette.textTertiary)
-                            Image(uiImage: img).resizable().scaledToFit().frame(maxHeight: 90)
+                            Image(uiImage: img).resizable().scaledToFit().eusoInkPreview(true).frame(maxHeight: 90)
                         }
                         .padding(12)
                         .background(RoundedRectangle(cornerRadius: Radius.md, style: .continuous).fill(palette.bgCard))
@@ -1646,7 +1646,7 @@ private struct CatalystPodReceiptBody355: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("RECEIVER SIGN").font(.system(size: 8, weight: .heavy)).foregroundStyle(palette.textSecondary)
                         if let b64 = store.pod?.signatureBase64, let data = Data(base64Encoded: b64), let img = UIImage(data: data) {
-                            Image(uiImage: img).resizable().scaledToFit().frame(width: 110, height: 26)
+                            Image(uiImage: img).resizable().scaledToFit().eusoInkPreview(true).frame(width: 110, height: 26)
                         } else {
                             Text("on record").font(.system(size: 10, weight: .semibold)).foregroundStyle(palette.textSecondary)
                         }

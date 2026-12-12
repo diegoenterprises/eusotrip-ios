@@ -238,10 +238,9 @@ public struct GradientSignaturePad: View {
                 .onChanged { value in
                     hasSignature = true
                     let p = value.location
-                    if strokes[strokes.count - 1].isEmpty {
+                    if strokes.last?.last != p {
                         strokes[strokes.count - 1].append(p)
                     }
-                    strokes[strokes.count - 1].append(p)
                 }
                 .onEnded { _ in
                     if !strokes[strokes.count - 1].isEmpty {
@@ -332,7 +331,7 @@ public struct GradientSignaturePad: View {
 
     private var canSign: Bool {
         switch mode {
-        case .draw:  return strokes.contains(where: { !$0.isEmpty })
+        case .draw:  return EusoGradientInkCanvas.hasInk(strokes)
         case .print: return !typedName.trimmingCharacters(in: .whitespaces).isEmpty
         }
     }
@@ -346,7 +345,7 @@ public struct GradientSignaturePad: View {
     @MainActor
     private func sign() async {
         let renderSize = CGSize(
-            width: max(800, canvasSize.width * 2),
+            width: min(2400, max(800, canvasSize.width * 2)),
             height: max(440, canvasHeight * 2)
         )
         let img = renderImage(size: renderSize)
@@ -360,76 +359,23 @@ public struct GradientSignaturePad: View {
     /// the web canvas → toDataURL("image/png") output shape so the
     /// agreements / BOL / POD / RC backends accept the same payload.
     private func renderImage(size: CGSize) -> UIImage {
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { ctx in
-            // Dark canvas BG to match web.
-            UIColor(red: 30/255, green: 30/255, blue: 46/255, alpha: 1).setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-
-            let cg = ctx.cgContext
-            let stop1 = UIColor(red: 20/255,  green: 115/255, blue: 255/255, alpha: 1).cgColor
-            let stop2 = UIColor(red: 123/255, green:  58/255, blue: 255/255, alpha: 1).cgColor
-            let stop3 = UIColor(red: 190/255, green:   1/255, blue: 255/255, alpha: 1).cgColor
-            let gradient = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [stop1, stop2, stop3] as CFArray,
-                locations: [0, 0.5, 1]
-            )!
-
-            switch mode {
-            case .draw:
-                let scale = CGSize(
-                    width: size.width / max(1, canvasSize.width),
-                    height: size.height / max(1, canvasSize.height)
-                )
-                cg.saveGState()
-                let path = CGMutablePath()
-                for stroke in strokes where stroke.count >= 2 {
-                    let scaled = stroke.map { CGPoint(x: $0.x * scale.width, y: $0.y * scale.height) }
-                    path.move(to: scaled[0])
-                    for p in scaled.dropFirst() {
-                        path.addLine(to: p)
-                    }
-                }
-                cg.addPath(path)
-                cg.setLineWidth(6.0)
-                cg.setLineCap(.round)
-                cg.setLineJoin(.round)
-                cg.replacePathWithStrokedPath()
-                cg.clip()
-                cg.drawLinearGradient(
-                    gradient,
-                    start: .zero,
-                    end: CGPoint(x: size.width, y: 0),
-                    options: []
-                )
-                cg.restoreGState()
-            case .print:
-                let text = typedName.trimmingCharacters(in: .whitespaces) as NSString
-                let font = UIFont.systemFont(ofSize: size.height * 0.35, weight: .heavy)
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: font,
-                    .foregroundColor: UIColor.white,
-                ]
-                let textBounds = text.boundingRect(
-                    with: CGSize(width: size.width - 48, height: size.height),
-                    options: [.usesLineFragmentOrigin],
-                    attributes: attrs,
-                    context: nil
-                )
-                let textRect = CGRect(
-                    x: 24, y: (size.height - textBounds.height) / 2,
-                    width: size.width - 48, height: textBounds.height
-                )
-                text.draw(in: textRect, withAttributes: attrs)
-                cg.setBlendMode(.sourceIn)
-                cg.drawLinearGradient(
-                    gradient,
-                    start: CGPoint(x: 0, y: textRect.midY),
-                    end: CGPoint(x: size.width, y: textRect.midY),
-                    options: []
-                )
+        if mode == .draw {
+            let normalized = strokes.map { stroke in
+                stroke.map { CGPoint(x: $0.x / max(1, canvasSize.width), y: $0.y / max(1, canvasSize.height)) }
             }
+            return EusoGradientInkCanvas.renderPNG(normalized, size: size, lineWidth: 6)
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let text = typedName.trimmingCharacters(in: .whitespacesAndNewlines) as NSString
+            let font = UIFont.systemFont(ofSize: size.height * 0.35, weight: .heavy)
+            let width = text.size(withAttributes: [.font: font]).width
+            let fitted = font.withSize(font.pointSize * min(1, (size.width - 48) / max(1, width)))
+            text.draw(at: CGPoint(x: 24, y: (size.height - fitted.lineHeight) / 2),
+                      withAttributes: [.font: fitted, .foregroundColor: UIColor.black])
         }
     }
 }

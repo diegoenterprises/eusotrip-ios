@@ -157,9 +157,9 @@ final class WeatherService: NSObject, ObservableObject {
     }
 
     private static let cachedSnapshotMaxAge: TimeInterval = 90 * 60
-    private static let cachedSnapshotFileName = "WeatherSnapshot.last-real.json"
+    private static let cachedSnapshotFileName = "WeatherSnapshot.observation-v2.json"
     /// Pre-757 UserDefaults blob (build-751 persistence) — migrated once.
-    private static let legacyDefaultsKey = "eusotrip.weather.lastGoodSnapshot.v1"
+    private static let legacyDefaultsKey = "eusotrip.weather.lastGoodSnapshot.v2"
 
     private static func storeLastSnapshot(_ snapshot: WeatherSnapshot) {
         lastSnapshot = snapshot
@@ -168,7 +168,7 @@ final class WeatherService: NSObject, ObservableObject {
 
     private static func isUsableCachedSnapshot(_ snapshot: WeatherSnapshot) -> Bool {
         guard let observedAt = snapshot.observedAt else { return false }
-        return Date().timeIntervalSince(observedAt) <= cachedSnapshotMaxAge
+        return (0...cachedSnapshotMaxAge).contains(Date().timeIntervalSince(observedAt))
     }
 
     /// Application Support (NON-purgeable) — Caches can be purged by iOS
@@ -331,6 +331,7 @@ final class WeatherService: NSObject, ObservableObject {
         // convert to imperial in the mapping below.
         let source: String?
         let fetchedAt: String?
+        let observedAt: String?
         let weatherCode: Int?
         let current: Current?
         let hourly: [Hour]?
@@ -628,15 +629,18 @@ final class WeatherService: NSObject, ObservableObject {
         // WeatherKit-backed now (PR #101); credit Apple Weather, never a
         // retired provider — and never mislabel OpenWeather as Open-Meteo.
         switch (server.source ?? "").lowercased() {
+        case "google_weather": snap.dataSource = .googleWeather
         case "weatherkit":  snap.dataSource = .weatherKit
         case "openweather": snap.dataSource = .openWeather
         case "openmeteo":   snap.dataSource = .openMeteo
         case "nws":         snap.dataSource = .nws
-        default:            snap.dataSource = .weatherKit
+        default:            return nil
         }
         snap.uvIndex = cur.uv.map { Int($0.rounded()) }
         snap.alert = alert
-        snap.observedAt = parseDate(server.fetchedAt) ?? Date()
+        guard let measured = parseDate(server.observedAt), measured <= Date(),
+              Date().timeIntervalSince(measured) <= Self.cachedSnapshotMaxAge else { return nil }
+        snap.observedAt = measured
 
         // Lane impact — best-effort; its own proc, never blocks the card.
         snap.laneImpact = await fetchLaneImpact()

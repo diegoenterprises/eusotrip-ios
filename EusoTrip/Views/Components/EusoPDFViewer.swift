@@ -570,9 +570,8 @@ struct EusoSignaturePadSheet: View {
 // Gradient-Ink label" defect and the POD solid-ink defect both came from
 // hand-copied pads; this is the de-duplication that prevents recurrence.
 // Canonical ink: the 3-stop brand gradient #1473FF → #7B3AFF → #BE01FF, rendered
-// identically on-screen (linearGradient shading) and in the PNG (CGGradient
-// clipped to the stroked path), reproducing the prior EusoSignaturePadSheet
-// renderer exactly so 435/PDF keep byte-identical output.
+// on-screen only. Print uses black ink.
+
 //
 // (Kept in this file: Views/Components is explicitly referenced in the Xcode
 // project rather than a synchronized group, so a standalone new file would not
@@ -586,75 +585,57 @@ struct EusoGradientInkCanvas: View {
     /// Canonical 3-stop EusoTrip brand gradient stops (#1473FF→#7B3AFF→#BE01FF).
     static let inkStops: [Color] = [Brand.blue, Color(hex: 0x7B3AFF), Brand.magenta]
 
+    static var displayInk: LinearGradient {
+        LinearGradient(colors: inkStops, startPoint: .leading, endPoint: .trailing)
+    }
+
+    // Keep unit coordinates across Duo resizing and POD handoff between pads.
     var body: some View {
-        Canvas { context, size in
-            for stroke in strokes where stroke.count > 1 {
-                var path = Path()
-                path.addLines(stroke)
-                context.stroke(
-                    path,
-                    with: .linearGradient(
-                        Gradient(colors: Self.inkStops),
-                        startPoint: .zero,
-                        endPoint: CGPoint(x: size.width, y: size.height)
-                    ),
-                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
-                )
-            }
-        }
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { v in
-                    if strokes.isEmpty { strokes = [[]] }
-                    strokes[strokes.count - 1].append(v.location)
+        GeometryReader { proxy in
+            Canvas { context, size in
+                for stroke in strokes where stroke.count > 1 {
+                    var path = Path()
+                    path.addLines(stroke.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) })
+                    context.stroke(path, with: .linearGradient(Gradient(colors: Self.inkStops),
+                        startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)),
+                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
                 }
-                .onEnded { _ in strokes.append([]) }
-        )
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in
+                    let size = proxy.size
+                    guard size.width > 0, size.height > 0 else { return }
+                    let point = CGPoint(x: min(1, max(0, v.location.x / size.width)),
+                                        y: min(1, max(0, v.location.y / size.height)))
+                    if strokes.isEmpty { strokes = [[]] }
+                    if strokes.last?.last != point { strokes[strokes.count - 1].append(point) }
+                }
+                .onEnded { _ in strokes.append([]) })
+        }
     }
 
     /// True once any stroke has ≥2 points (the user actually drew something).
     static func hasInk(_ strokes: [[CGPoint]]) -> Bool { strokes.contains { $0.count > 1 } }
 
-    /// Rasterize the strokes to a gradient-ink PNG on a white background.
-    /// `size` is the export size — callers pick their aspect (600×240 PDF/435,
-    /// 600×200 agreements, 600×180 POD).
+    /// Document evidence is black on white. EusoInk is a display treatment only.
     static func renderPNG(_ strokes: [[CGPoint]], size: CGSize, lineWidth: CGFloat = 3) -> UIImage {
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { ctx in
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let cg = ctx.cgContext
-            UIColor.white.setFill()
+            cg.setFillColor(UIColor.white.cgColor)
             cg.fill(CGRect(origin: .zero, size: size))
-            let scaleX: CGFloat = size.width / 360.0
-            let scaleY: CGFloat = size.height / 200.0
-            cg.scaleBy(x: scaleX, y: scaleY)
-            cg.setLineWidth(lineWidth / max(scaleX, 1))
+            cg.setStrokeColor(UIColor.black.cgColor)
+            cg.setLineWidth(lineWidth)
             cg.setLineCap(.round)
             cg.setLineJoin(.round)
-            let cgColors = [
-                UIColor(red: 20 / 255,  green: 115 / 255, blue: 255 / 255, alpha: 1).cgColor,
-                UIColor(red: 123 / 255, green: 58 / 255,  blue: 255 / 255, alpha: 1).cgColor,
-                UIColor(red: 190 / 255, green: 1 / 255,   blue: 255 / 255, alpha: 1).cgColor,
-            ]
             for stroke in strokes where stroke.count > 1 {
-                cg.beginPath()
-                cg.move(to: stroke[0])
-                for p in stroke.dropFirst() { cg.addLine(to: p) }
-                cg.replacePathWithStrokedPath()
-                cg.clip()
-                if let grad = CGGradient(
-                    colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                    colors: cgColors as CFArray,
-                    locations: [0.0, 0.5, 1.0]
-                ) {
-                    cg.drawLinearGradient(
-                        grad,
-                        start: .zero,
-                        end: CGPoint(x: size.width / scaleX, y: size.height / scaleY),
-                        options: []
-                    )
-                }
-                cg.resetClip()
+                cg.addLines(between: stroke.map { CGPoint(
+                    x: lineWidth / 2 + $0.x * (size.width - lineWidth),
+                    y: lineWidth / 2 + $0.y * (size.height - lineWidth)) })
+                cg.strokePath()
             }
         }
     }
@@ -663,5 +644,17 @@ struct EusoGradientInkCanvas: View {
     /// endpoint accepts).
     static func renderPNGBase64(_ strokes: [[CGPoint]], size: CGSize, lineWidth: CGFloat = 3) -> String {
         renderPNG(strokes, size: size, lineWidth: lineWidth).pngData()?.base64EncodedString() ?? ""
+    }
+}
+
+extension View {
+    // Only apply to signature images. Screen blending keeps white paper white.
+    @ViewBuilder func eusoInkPreview(_ enabled: Bool) -> some View {
+        if enabled {
+            self.overlay(Rectangle().fill(EusoGradientInkCanvas.displayInk).blendMode(.screen))
+                .compositingGroup()
+        } else {
+            self
+        }
     }
 }

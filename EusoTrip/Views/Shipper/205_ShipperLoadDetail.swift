@@ -478,7 +478,7 @@ struct ShipperLoadDetail: View {
             if let img = decodeBase64Image(podPacket?.signatureBase64) {
                 Image(uiImage: img)
                     .resizable()
-                    .scaledToFit()
+                    .scaledToFit().eusoInkPreview(true)
                     .frame(maxWidth: .infinity, minHeight: 80)
                     .background(palette.bgCardSoft,
                                 in: RoundedRectangle(cornerRadius: Radius.md))

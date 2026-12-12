@@ -375,6 +375,7 @@ struct WeatherSnapshot: Hashable, Codable {
     /// a number came from.
     enum DataSource: String, Hashable, Codable {
         case appleWeather   // server weather.byLatLon (Apple WeatherKit-backed)
+        case googleWeather = "google_weather"
         case weatherKit   // Apple WeatherKit
         case nws          // api.weather.gov
         case openMeteo    // open-meteo.com
@@ -391,6 +392,7 @@ struct WeatherSnapshot: Hashable, Codable {
         var attribution: String {
             switch self {
             case .appleWeather: return "Apple Weather"
+            case .googleWeather: return "Google Weather"
             case .weatherKit: return "Apple Weather"
             case .nws:        return "NWS"
             case .openMeteo:  return "Open-Meteo"
@@ -736,7 +738,7 @@ struct WeatherSnapshot: Hashable, Codable {
 
     /// "2m ago" / "just now" / "1h ago" — nil when `observedAt` unknown.
     var updatedAgoDisplay: String? {
-        guard let observedAt else { return nil }
+        guard let observedAt, observedAt <= Date() else { return nil }
         let secs = max(0, Int(Date().timeIntervalSince(observedAt)))
         if secs < 60 { return "just now" }
         let mins = secs / 60
