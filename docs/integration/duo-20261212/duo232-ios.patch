@@ -1,0 +1,1417 @@
+--- a/EusoTrip/Services/XRSessionBridge.swift
++++ b/EusoTrip/Services/XRSessionBridge.swift
+@@ -136,7 +136,7 @@
+             await advanceToCurrent()
+         } catch {
+             lastError = (error as NSError).localizedDescription
+-            phase = .error(lastError ?? "Unknown error")
++            phase = .error(lastError ?? "The checklist did not start. Check the load details.")
+         }
+     }
+ 
+--- a/EusoTrip/Theme/DesignSystem.swift
++++ b/EusoTrip/Theme/DesignSystem.swift
+@@ -3427,20 +3427,35 @@
+ /// fold (44) carrying nothing, and ONE dock for the surface resolved from
+ /// the signed-in role's dock contract.
+ struct EusoLeaves<Leading: View, Trailing: View>: View {
++    let split: Bool
+     @ViewBuilder var leading: () -> Leading
+     @ViewBuilder var trailing: () -> Trailing
++    @Environment(\.eusoDockHidden) private var inheritedDockHidden
+ 
+     var body: some View {
+         ZStack(alignment: .bottom) {
+             HStack(spacing: 0) {
+-                leading()
+-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+-                Color.clear.frame(width: 44)
++                if split {
++                    leading()
++                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
++                    Color.clear.frame(width: 44)
++                }
++                // Keep the same detail subtree when the system resizes this window.
+                 trailing()
+                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+             }
+-            .environment(\.eusoDockHidden, true)
+-            BottomNav(leading: [], trailing: [])
++            .environment(\.eusoDockHidden, split || inheritedDockHidden)
++            if split && !inheritedDockHidden { BottomNav(leading: [], trailing: []) }
++        }
++    }
++}
++
++extension View {
++    func observeEusoSplitSpace(_ available: Binding<Bool>) -> some View {
++        onGeometryChange(for: Bool.self) { proxy in
++            proxy.size.width >= 644
++        } action: { enoughSpace in
++            available.wrappedValue = enoughSpace
+         }
+     }
+ }
+@@ -3456,15 +3471,19 @@
+     @ViewBuilder let content: () -> Content
+     @Environment(\.horizontalSizeClass) private var sizeClass
+ 
++    @State private var enoughSpace = false
++    @Environment(\.dynamicTypeSize) private var typeSize
++
+     var body: some View {
+-        if sizeClass == .regular, stack.count >= 3 {
+-            let parentId = stack[stack.count - 2]
+-            EusoLeaves {
++        if stack.count >= 3, let parentId = stack.dropLast().last {
++            EusoLeaves(split: enoughSpace && sizeClass == .regular && !typeSize.isAccessibilitySize) {
+                 parent(parentId).id("leaf-\(parentId)")
+             } trailing: {
+                 content()
+             }
++            .observeEusoSplitSpace($enoughSpace)
+         } else {
++            // Home measures its own columns. Avoid another full-height layout pass.
+             content()
+         }
+     }
+--- a/EusoTrip/Views/Admin/803_AdminTenantDetail.swift
++++ b/EusoTrip/Views/Admin/803_AdminTenantDetail.swift
+@@ -773,7 +773,7 @@
+ 
+     private func readableError(_ err: Error) -> String {
+         if let api = err as? EusoTripAPIError {
+-            return api.errorDescription ?? "Unknown error"
++            return api.errorDescription ?? "Account details are unavailable. Reload the page."
+         }
+         return err.localizedDescription
+     }
+--- a/EusoTrip/Views/Broker/400_BrokerHome.swift
++++ b/EusoTrip/Views/Broker/400_BrokerHome.swift
+@@ -406,7 +406,7 @@
+                     EusoSymbol("exclamationmark.triangle.fill", size: 11)
+                         .font(.system(size: 11, weight: .bold))
+                         .foregroundStyle(LinearGradient.diagonal)
+-                    Text("NEEDS YOUR ATTENTION")
++                    Text("BROKER ALERTS")
+                         .font(.system(size: 11, weight: .bold)).tracking(0.8)
+                         .foregroundStyle(palette.textPrimary)
+                     Spacer()
+@@ -635,11 +635,11 @@
+         let critical = rows.filter { $0.severity.lowercased() == "critical" }.count
+         let watch = rows.filter { $0.severity.lowercased() == "warning" }.count
+         if rows.isEmpty {
+-            HomeCardEmpty(text: "No loads need attention.")
++            HomeCardEmpty(text: "No load alerts.")
+         } else {
+             HomeAttentionBar(counts: [
+                 HomeAttentionCount(count: critical, label: "Critical", color: Brand.danger),
+-                HomeAttentionCount(count: watch, label: "Watch", color: Brand.warning),
++                HomeAttentionCount(count: watch, label: "Review", color: Brand.warning),
+                 HomeAttentionCount(count: rows.count - critical - watch, label: "Other", color: palette.textSecondary)
+             ])
+             ForEach(rows.prefix(3)) { row in
+--- a/EusoTrip/Views/Carrier/300_CarrierHome.swift
++++ b/EusoTrip/Views/Carrier/300_CarrierHome.swift
+@@ -449,16 +449,16 @@
+                 listSkeleton
+             case .loaded(let rows):
+                 if rows.isEmpty {
+-                    EusoEmptyState(systemImage: "checkmark.circle", title: "All clear",
+-                                   subtitle: "No loads need attention right now.")
++                    EusoEmptyState(systemImage: "checkmark.circle", title: "No load alerts",
++                                   subtitle: "Refresh to check for new alerts.")
+                 } else {
+                     VStack(spacing: Space.s2) {
+                         ForEach(rows.prefix(3)) { alertRow($0) }
+                     }
+                 }
+             case .empty:
+-                EusoEmptyState(systemImage: "checkmark.circle", title: "All clear",
+-                               subtitle: "No loads need attention right now.")
++                EusoEmptyState(systemImage: "checkmark.circle", title: "No load alerts",
++                               subtitle: "Refresh to check for new alerts.")
+             case .error(let e):
+                 inlineError(e) { Task { await alerts.refresh() } }
+             }
+--- a/EusoTrip/Views/Carrier/315_CarrierMaintenance.swift
++++ b/EusoTrip/Views/Carrier/315_CarrierMaintenance.swift
+@@ -194,10 +194,10 @@
+                 }
+                 if let c = list?.counts {
+                     HStack(spacing: 18) {
+-                        figure("\(c.waitingOnYou)", "waiting on you"); figure("\(c.open)", "open"); figure("\(c.closed)", "closed")
++                        figure("\(c.waitingOnYou)", "for review"); figure("\(c.open)", "open"); figure("\(c.closed)", "closed")
+                     }
+                 }
+-                Picker("Show", selection: $filter) { Text("Open").tag("open"); Text("Waiting on you").tag("waiting_on_you"); Text("Closed").tag("closed") }
++                Picker("Show", selection: $filter) { Text("Open").tag("open"); Text("For review").tag("waiting_on_you"); Text("Closed").tag("closed") }
+                     .pickerStyle(.segmented)
+                 if let l = list {
+                     if l.rows.isEmpty {
+@@ -215,7 +215,7 @@
+                                     Spacer()
+                                     VStack(alignment: .trailing, spacing: 3) {
+                                         Text(r.estimateTotal?.text ?? "No estimate").font(EType.mono(.caption)).foregroundStyle(palette.textPrimary)
+-                                        if r.waitingOnYou { Text("YOUR MOVE").font(EType.mono(.micro)).foregroundStyle(Brand.blue) }
++                                        if r.waitingOnYou { Text("REVIEW REQUEST").font(EType.mono(.micro)).foregroundStyle(Brand.blue) }
+                                     }
+                                 }
+                                 .padding(.vertical, 12).contentShape(Rectangle())
+--- a/EusoTrip/Views/Catalyst/500_CatalystHome.swift
++++ b/EusoTrip/Views/Catalyst/500_CatalystHome.swift
+@@ -448,7 +448,7 @@
+     @ViewBuilder
+     private var catalystAlertsWidget: some View {
+         HomeWidgetBox {
+-            Text("FLEET ATTENTION")
++            Text("FLEET ALERTS")
+                 .font(EType.mono(.micro)).tracking(1.2)
+                 .foregroundStyle(palette.textSecondary)
+             switch alerts.state {
+@@ -470,7 +470,7 @@
+         let watch = rows.filter { $0.severity.lowercased() == "warning" }.count
+         let other = rows.count - critical - watch
+         if rows.isEmpty {
+-            Text("No loads need attention.")
++            Text("No load alerts.")
+                 .font(EType.body)
+                 .foregroundStyle(palette.textSecondary)
+         } else {
+@@ -485,7 +485,7 @@
+             .frame(height: 4)
+             HStack(spacing: 18) {
+                 attentionCount(critical, "CRITICAL", Brand.danger)
+-                attentionCount(watch, "WATCH", Brand.warning)
++                attentionCount(watch, "REVIEW", Brand.warning)
+                 if other > 0 { attentionCount(other, "OTHER", palette.textSecondary) }
+                 Spacer()
+             }
+--- a/EusoTrip/Views/Components/HomeWidgetSystem.swift
++++ b/EusoTrip/Views/Components/HomeWidgetSystem.swift
+@@ -200,8 +200,8 @@
+ 
+     private static func inferredDefinition(_ id: String, role: String) -> HomeWidgetDef {
+         let explicit: [String: (String, String, HomeWidgetCategory)] = [
+-            "current_route": ("Current route", "Active route and arrival intelligence", .tracking),
+-            "driver_instrument": ("Drive left", "Driving time, EusoWallet balance and the next delivery", .compliance),
++            "current_route": ("Current route", "Current route and estimated arrival time", .tracking),
++            "driver_instrument": ("Drive time left", "Driving time, EusoWallet balance and the next delivery", .compliance),
+             "post_truck": ("Post your truck", "Post an available truck to receive offers", .operations),
+             "rail_overview": ("Rail overview", "Cars moving, transit and inspection results", .tracking),
+             "vessel_overview": ("Vessel overview", "Revenue, transit and inspection results", .tracking),
+@@ -210,16 +210,16 @@
+             "hos_tracker": ("HOS tracker", "Driving and duty clocks", .compliance),
+             "earnings_summary": ("Earnings", "Pay, bonuses and settlement trend", .financial),
+             "haul": ("The Haul", "Weekly missions, streaks and driver progress", .performance),
+-            "compliance": ("Compliance countdown", "Driver requirements approaching action dates", .compliance),
++            "compliance": ("Compliance deadlines", "Upcoming driver deadlines", .compliance),
+             "activeLoads": ("Active loads", "Loads moving through pickup, transit and delivery", .tracking),
+             "esang": ("ESANG brief", "Guidance based on the shipper's current work", .planning),
+             "spend_summary": ("Freight spend", "Committed freight cost and recent variance", .financial),
+-            "attention_alerts": ("Shipment attention", "Loads, documents and appointments needing action", .operations),
++            "attention_alerts": ("Load alerts", "Review loads with pending bids or no bids", .operations),
+             "activeMatches": ("Capacity matches", "Shipper demand matched to available capacity", .operations),
+             "gmv_summary": ("Network value", "Freight value moving through the carrier network", .financial),
+-            "catalyst_alerts": ("Fleet attention", "Driver, vehicle and load exceptions needing action", .safety),
++            "catalyst_alerts": ("Fleet alerts", "Driver, vehicle and load exceptions needing action", .safety),
+             "openTenders": ("Open tenders", "Tenders awaiting carrier response or award", .operations),
+-            "margin_summary": ("Margin bridge", "Expected buy, sell and gross-margin position", .financial),
++            "margin_summary": ("Freight margin", "Estimated cost, price and gross margin", .financial),
+             "broker_alerts": ("Broker exceptions", "Tender, carrier and appointment risks needing action", .operations),
+             "priority": ("Priority queue", "The dispatch desk's most urgent work", .operations),
+             "tender_queue": ("Tender queue", "Tenders awaiting review, acceptance or assignment", .operations),
+@@ -243,7 +243,7 @@
+             "pending_invoices": ("Invoices to review", "Purchased receivables awaiting a funding decision", .financial),
+             "funded_invoices": ("Funded invoices", "Advances, reserves and settlement status", .financial),
+             "receivables_aging": ("Receivables aging", "Open balances grouped by due window", .financial),
+-            "rail_actions": ("Shipment actions", "Shipment context and tracking summary", .operations),
++            "rail_actions": ("Shipment actions", "Shipment details and tracking", .operations),
+             "rail_eusocard": ("Rail EusoCard", "Rail spend card and setup", .financial),
+             "rail_attention": ("Rail shipment alerts", "Reported holds and exceptions", .operations),
+             "vessel_actions": ("Booking actions", "Create and manage vessel bookings", .operations),
+@@ -251,7 +251,7 @@
+             "vessel_ready_to_book": ("Ready to book", "Shipment requests available for booking", .operations),
+             "vessel_esang": ("Vessel ESANG", "Booking and voyage assistance", .planning),
+             "rail_shipments": ("Rail movements", "Rail shipments by origin, interchange and destination", .tracking),
+-            "rail_eta_watch": ("Rail ETA watch", "Interchange and destination arrival exposure", .tracking),
++            "rail_eta_watch": ("Rail arrival times", "Estimated arrival at each interchange and destination", .tracking),
+             "rail_demurrage": ("Rail demurrage", "Free-time deadlines and accruing rail charges", .financial),
+             "rail_yard_operations": ("Yard operations", "Railcars awaiting pull, placement or release", .operations),
+             "railcar_health": ("Railcar health", "Equipment defects, inspections and shop holds", .safety),
+@@ -267,31 +267,31 @@
+             "slow_orders": ("Slow orders", "Speed restrictions affecting the assigned route", .safety),
+             "rail_tenders": ("Rail tenders", "Offers awaiting quote, award or acceptance", .operations),
+             "rail_rates": ("Rail rate desk", "Contract, tariff and spot-rate comparisons", .financial),
+-            "interchange_risk": ("Interchange risk", "Connections exposed to missed handoff", .planning),
++            "interchange_risk": ("Interchange risk", "Connections at risk of delay", .planning),
+             "vessel_bookings": ("Ocean bookings", "Bookings by vessel, voyage and lifecycle state", .tracking),
+-            "vessel_eta_watch": ("Vessel ETA watch", "Port calls and transshipment connection exposure", .tracking),
+-            "demurrage_watch": ("Container free time", "Last-free-day and demurrage exposure", .financial),
++            "vessel_eta_watch": ("Vessel arrival times", "Port calls and transfer risks", .tracking),
++            "demurrage_watch": ("Container free time", "Last free day and possible demurrage charges", .financial),
+             "bookings_overview": ("Vessel bookings", "Active ocean bookings", .tracking),
+             "crew_roster": ("Crew roster", "Vessel crew readiness", .operations),
+             "port_lineup": ("Port lineup", "Expected arrivals, departures and anchorage order", .operations),
+             "berth_schedule": ("Berth schedule", "Berth windows, conflicts and turnaround", .planning),
+             "port_exceptions": ("Port exceptions", "Weather, clearance and terminal constraints", .safety),
+             "vessel_position": ("Vessel position", "Course, speed and next navigational milestone", .tracking),
+-            "crew_rest": ("Crew rest", "Watchkeeping rest and relief exposure", .safety),
++            "crew_rest": ("Crew rest", "Crew rest and relief times", .safety),
+             "marine_conditions": ("Marine conditions", "Wind, sea and port conditions for the voyage", .planning),
+             "vessel_tenders": ("Ocean tenders", "Requests awaiting quote, award or booking", .operations),
+-            "booking_pipeline": ("Booking pipeline", "Space requests progressing toward confirmation", .operations),
+-            "port_rates": ("Port rate desk", "Ocean, terminal and accessorial cost basis", .financial),
++            "booking_pipeline": ("Booking requests", "Space requests awaiting confirmation", .operations),
++            "port_rates": ("Port rates", "Ocean freight, terminal and additional charges", .financial),
+             "customs_entries": ("Customs entries", "Entries by filing, review and release state", .compliance),
+             "customs_holds": ("Customs holds", "Agency holds and documents needed for release", .compliance),
+             "filing_deadlines": ("Filing deadlines", "Entry and manifest submissions approaching cutoff", .compliance),
+             "zeun_work_orders": ("Work orders", "Open Zeun service work", .operations),
+             "zeun_team": ("Field team", "Technician availability and assignment", .management),
+-            "zeun_sla": ("SLA watch", "Response and resolution commitments", .performance),
++            "zeun_sla": ("Service deadlines", "Response and resolution commitments", .performance),
+             "weather_alerts": ("Route weather alerts", "Conditions affecting the driver's active lane", .safety),
+-            "near_me_intel": ("Nearby load intelligence", "Available freight near the driver's position", .planning),
++            "near_me_intel": ("Nearby loads", "Available freight near the driver's position", .planning),
+             "performance_score": ("Driver performance", "Safety, service and efficiency measures", .performance),
+-            "vehicle_health": ("Vehicle health", "Inspection, diagnostic and maintenance attention", .safety),
++            "vehicle_health": ("Vehicle health", "Inspections, fault codes and maintenance", .safety),
+             "mileage_tracker": ("Mileage tracker", "Load, route and settlement miles", .tracking),
+             "fuel_economy": ("Fuel economy", "Consumption and efficiency by operating period", .performance),
+             "wallet_activity": ("Wallet activity", "Recent driver credits, debits and payouts", .financial),
+@@ -299,11 +299,11 @@
+             "rest_areas": ("Rest areas", "Parking and rest options along the route", .planning),
+             "hotZones": ("Freight hot zones", "Nearby demand and market activity", .planning),
+             "revenue_summary": ("Fleet revenue", "Completed, in-transit and unsettled freight value", .financial),
+-            "carrier_alerts": ("Carrier attention", "Driver, equipment and load exceptions", .operations),
++            "carrier_alerts": ("Carrier alerts", "Driver, equipment and load exceptions", .operations),
+         ]
+         let tuple = explicit[id]
+         let name = tuple?.0 ?? "Widget unavailable"
+-        let summary = tuple?.1 ?? "This widget is not available for display."
++        let summary = tuple?.1 ?? "This widget is unavailable."
+         let category = tuple?.2 ?? .operations
+         return def(id, name, summary, icon(for: id, category: category), category, [role])
+     }
+@@ -904,6 +904,69 @@
+     }
+ }
+ 
++// Side preferences belong to the local window layout. The cloud grid keeps
++// the canonical widget order and sizes for phones and other clients.
++struct HomeBoardSides: Codable, Equatable {
++    var trailing: [String: Bool] = [:]
++    var swapped = false
++    var joined = false
++
++    static func canSplit(width: CGFloat, regular: Bool, accessible: Bool) -> Bool {
++        regular && width >= 644 && !accessible
++    }
++
++    func placements(_ rows: [[HomeWidgetSlot]]) -> [String: Bool] {
++        var result = [String: Bool]()
++        for (index, row) in rows.enumerated() {
++            for slot in row {
++                result[slot.widgetId] = trailing[slot.widgetId] ?? !index.isMultiple(of: 2)
++            }
++        }
++        return result
++    }
++
++    static func pack(_ slots: [HomeWidgetSlot]) -> [[HomeWidgetSlot]] {
++        var rows = [[HomeWidgetSlot]]()
++        for slot in slots {
++            if slot.span == .half, let last = rows.last, last.count == 1, last[0].span == .half {
++                rows[rows.count - 1].append(slot)
++            } else {
++                rows.append([slot])
++            }
++        }
++        return rows
++    }
++
++    func rows(_ slots: [HomeWidgetSlot], on side: Bool) -> [[HomeWidgetSlot]] {
++        let map = placements(Self.pack(slots))
++        return Self.pack(slots.filter { map[$0.widgetId] == side })
++    }
++
++    static func dropID(_ values: [String], token: UUID, slots: [HomeWidgetSlot]) -> String? {
++        let prefix = token.uuidString + "/"
++        guard values.count == 1, let value = values.first, value.hasPrefix(prefix) else { return nil }
++        let id = String(value.dropFirst(prefix.count))
++        return slots.contains { $0.widgetId == id } ? id : nil
++    }
++}
++
++
++private struct HomeBoardDrag: ViewModifier {
++    @Environment(\.palette) private var palette
++    let enabled: Bool
++    let value: String
++    let name: String
++    func body(content: Content) -> some View {
++        if enabled {
++            content.draggable(value) {
++                Text(name).padding(8).background(palette.bgCard, in: Capsule())
++            }
++        } else {
++            content
++        }
++    }
++}
++
+ struct HomeWidgetGrid: View {
+     @Environment(\.palette) private var palette
+     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+@@ -961,27 +1024,7 @@
+                 if store.canEdit { emptyState }
+             } else {
+                 if twoColumnBoard {
+-                    // W1MT10b (MT10B_03, open flat on the Duo): the first card
+-                    // and every other one after it on the leading leaf, the
+-                    // second and every other one after it on the trailing
+-                    // leaf, in the saved order (D7 row major). Each leaf
+-                    // stacks on its own; the fold between them carries
+-                    // nothing.
+-                    let units = packedRows
+-                    HStack(alignment: .top, spacing: Self.foldGutter) {
+-                        VStack(alignment: .leading, spacing: Space.s3) {
+-                            ForEach(Array(stride(from: 0, to: units.count, by: 2)), id: \.self) { i in
+-                                rowView(units[i]).frame(maxWidth: .infinity, alignment: .topLeading)
+-                            }
+-                        }
+-                        .frame(maxWidth: .infinity, alignment: .topLeading)
+-                        VStack(alignment: .leading, spacing: Space.s3) {
+-                            ForEach(Array(stride(from: 1, to: units.count, by: 2)), id: \.self) { i in
+-                                rowView(units[i]).frame(maxWidth: .infinity, alignment: .topLeading)
+-                            }
+-                        }
+-                        .frame(maxWidth: .infinity, alignment: .topLeading)
+-                    }
++                    splitBoard
+                 } else {
+                     ForEach(Array(packedRows.enumerated()), id: \.offset) { _, row in
+                         rowView(row)
+@@ -989,8 +1032,35 @@
+                 }
+             }
+         }
+-        .preference(key: EusoRegularBoardKey.self, value: twoColumnBoard)
+-        .task(id: identity) { await store.configure(userID: session.user?.id ?? "", companyID: session.user?.companyId) }
++        // Ask the shell for its available width before measuring. Its default
++        // reading column is narrower than the minimum width of two panes.
++        .preference(key: EusoRegularBoardKey.self, value: boardSizeClass == .regular && !singleColumn)
++        .background(GeometryReader { proxy in
++            Color.clear.onAppear { boardWidth = proxy.size.width }
++                .onChange(of: proxy.size.width) { _, width in
++                    boardWidth = width
++                    cancelMove()
++                }
++        })
++        .onChange(of: twoColumnBoard) { _, _ in cancelMove() }
++        .onChange(of: editing) { _, _ in cancelMove() }
++        .onChange(of: scenePhase) { _, _ in cancelMove() }
++        .onChange(of: store.layout) { _, _ in cancelMove() }
++        .onDisappear { cancelMove() }
++        .task(id: identity) {
++            if loadedIdentity != identity {
++                cancelMove()
++                editing = false
++                showLibrary = false
++                firstAnchor = nil
++                secondAnchor = nil
++                sides = UserDefaults.standard.data(forKey: sidesKey).flatMap {
++                    try? JSONDecoder().decode(HomeBoardSides.self, from: $0)
++                } ?? HomeBoardSides()
++                loadedIdentity = identity
++            }
++            await store.configure(userID: session.user?.id ?? "", companyID: session.user?.companyId)
++        }
+         .onChange(of: store.canEdit) { _, canEdit in
+             if !canEdit {
+                 editing = false
+@@ -1067,27 +1137,128 @@
+     /// The fold is the board's gutter (Duo notes: fold 453.5 to 497.5).
+     private static let foldGutter: CGFloat = 44
+     @Environment(\.horizontalSizeClass) private var boardSizeClass
+-    /// Regular width and not an accessibility text size: two columns.
+-    private var twoColumnBoard: Bool { boardSizeClass == .regular && !singleColumn }
++    @State private var boardWidth: CGFloat = 0
++    @State private var sides = HomeBoardSides()
++    @State private var loadedIdentity: String?
++    @State private var firstAnchor: String?
++    @State private var secondAnchor: String?
++    @State private var dropToken = UUID()
++    @Environment(\.accessibilityReduceMotion) private var reduceMotion
++    @Environment(\.scenePhase) private var scenePhase
++    private var canSplit: Bool {
++        HomeBoardSides.canSplit(width: boardWidth, regular: boardSizeClass == .regular, accessible: singleColumn)
++    }
++    private var twoColumnBoard: Bool { canSplit && !sides.joined }
++    private var sidesKey: String { identity + ".sides.v1" }
++
++    private func cancelMove() {
++        dropToken = UUID()
++        hoverID = nil
++    }
++
++    private func saveSides(_ value: HomeBoardSides) {
++        guard loadedIdentity == identity, store.canEdit else { return }
++        cancelMove()
++        sides = value
++        if let data = try? JSONEncoder().encode(value) {
++            UserDefaults.standard.set(data, forKey: sidesKey)
++        }
++    }
++
++    private func moveWidget(_ id: String, before target: String?, side: Bool?) -> Bool {
++        guard editing, store.canEdit, loadedIdentity == identity, scenePhase == .active,
++              id != target, store.layout.contains(where: { $0.widgetId == id }),
++              (side != nil) == twoColumnBoard else { return false }
++        if let target, !store.layout.contains(where: { $0.widgetId == target }) { return false }
++        if let side {
++            var next = sides
++            next.trailing = sides.placements(packedRows)
++            next.trailing[id] = side
++            saveSides(next)
++        }
++        cancelMove()
++        if let target { store.move(id, before: target) }
++        else { store.move(id, delta: store.layout.count) }
++        return true
++    }
++
++    private func receive(_ values: [String], before target: String?, side: Bool?) -> Bool {
++        guard let id = HomeBoardSides.dropID(values, token: dropToken, slots: store.layout) else { return false }
++        return moveWidget(id, before: target, side: side)
++    }
++
++    private func leaf(_ side: Bool) -> some View {
++        let rows = sides.rows(store.layout, on: side)
++        return ScrollView(.vertical) {
++            LazyVStack(alignment: .leading, spacing: Space.s3) {
++                ForEach(rows, id: \.first?.widgetId) { row in
++                    rowView(row).frame(maxWidth: .infinity, alignment: .topLeading).id(row[0].widgetId)
++                }
++                if editing {
++                    Text(rows.isEmpty ? "Move a widget here" : "Move to the end")
++                        .font(EType.caption).foregroundStyle(palette.textSecondary)
++                        .frame(maxWidth: .infinity, minHeight: 54)
++                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.borderFaint))
++                        .contentShape(Rectangle())
++                        .dropDestination(for: String.self) { values, _ in
++                            receive(values, before: nil, side: side)
++                        }
++                }
++            }
++            .scrollTargetLayout()
++            .padding(.bottom, 24)
++        }
++        .scrollPosition(id: side ? $secondAnchor : $firstAnchor, anchor: .top)
++        .frame(maxWidth: .infinity, alignment: .topLeading)
++    }
++
++    private var splitBoard: some View {
++        HStack(alignment: .top, spacing: Self.foldGutter) {
++            ForEach(sides.swapped ? [true, false] : [false, true], id: \.self) { side in
++                leaf(side)
++            }
++        }
++        .containerRelativeFrame(.vertical) { length, _ in
++            max(180, length - (editing ? 172 : 116))
++        }
++    }
++
++    private var sidesMenu: some View {
++        Menu {
++            if twoColumnBoard {
++                Button("Swap sides") {
++                    var next = sides
++                    next.swapped.toggle()
++                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { saveSides(next) }
++                }
++            }
++            Button(sides.joined ? "Show both sides" : "Use one column") {
++                var next = sides
++                next.joined.toggle()
++                saveSides(next)
++            }
++            Button("Restore default sides") {
++                firstAnchor = nil
++                secondAnchor = nil
++                saveSides(HomeBoardSides())
++            }
++        } label: {
++            Label("Sides", systemImage: "rectangle.split.2x1")
++                .font(EType.caption.weight(.semibold))
++                .foregroundStyle(palette.textPrimary)
++                .padding(.horizontal, 12).frame(minHeight: 44)
++                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(LinearGradient.primary, lineWidth: 1.3))
++        }
++        .disabled(!store.canEdit)
++    }
++
+ 
+     private var identity: String { HomeWidgetLayoutStore.cacheKey(userID: session.user?.id ?? "", companyID: session.user?.companyId, role: role) }
+     private var singleColumn: Bool { dynamicTypeSize.isAccessibilitySize }
+ 
+     private var packedRows: [[HomeWidgetSlot]] {
+         guard !singleColumn else { return store.layout.map { [$0] } }
+-        var rows: [[HomeWidgetSlot]] = []
+-        var index = 0
+-        while index < store.layout.count {
+-            let slot = store.layout[index]
+-            if slot.span == .half, index + 1 < store.layout.count, store.layout[index + 1].span == .half {
+-                rows.append([slot, store.layout[index + 1]])
+-                index += 2
+-            } else {
+-                rows.append([slot])
+-                index += 1
+-            }
+-        }
+-        return rows
++        return HomeBoardSides.pack(store.layout)
+     }
+ 
+     @ViewBuilder
+@@ -1101,6 +1272,7 @@
+ 
+     private var toolbarRow: some View {
+         HStack(spacing: Space.s2) {
++            if editing && canSplit { sidesMenu }
+             Spacer(minLength: 0)
+             Button {
+                 withAnimation(.easeOut(duration: 0.18)) { editing.toggle() }
+@@ -1120,7 +1292,7 @@
+             if editing {
+                 Button { showLibrary = true } label: { EusoSymbol("plus").foregroundStyle(palette.textPrimary).frame(width: 40, height: 40).overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(LinearGradient.diagonal.opacity(0.6), lineWidth: 1.1)) }
+                     .buttonStyle(.plain).accessibilityLabel("Add widget")
+-                Button { withAnimation(.easeOut(duration: 0.18)) { store.reset() } } label: { Text("Reset").font(EType.caption.weight(.semibold)).frame(minWidth: 44, minHeight: 44) }
++                Button { withAnimation(.easeOut(duration: 0.18)) { saveSides(HomeBoardSides()); store.reset() } } label: { Text("Reset").font(EType.caption.weight(.semibold)).frame(minWidth: 44, minHeight: 44) }
+                     .buttonStyle(.plain).foregroundStyle(palette.textSecondary)
+             }
+         }
+@@ -1252,6 +1424,12 @@
+                 if editing {
+                     HStack(spacing: 5) {
+                         Menu {
++                            if twoColumnBoard {
++                                Button("Move to other side") {
++                                    let current = sides.placements(packedRows)[slot.widgetId] ?? false
++                                    _ = moveWidget(slot.widgetId, before: nil, side: !current)
++                                }
++                            }
+                             ForEach(HomeWidgetSpan.allCases, id: \.self) { span in
+                                 Button { withAnimation { store.resize(slot.widgetId, to: span) } } label: { Label(span.menuLabel, eusoSymbol: span.menuIcon) }
+                             }
+@@ -1278,15 +1456,10 @@
+                     .accessibilityHidden(true)
+                 }
+             }
+-            .draggable(slot.widgetId) {
+-                Text(definition.name)
+-                    .padding(8)
+-                    .background(palette.bgCard, in: Capsule())
+-            }
++            .modifier(HomeBoardDrag(enabled: editing && store.canEdit, value: dropToken.uuidString + "/" + slot.widgetId, name: definition.name))
+             .dropDestination(for: String.self) { values, _ in
+-                guard editing, let id = values.first else { return false }
+-                withAnimation { store.move(id, before: slot.widgetId) }
+-                return true
++                let side = twoColumnBoard ? sides.placements(packedRows)[slot.widgetId] : nil
++                return receive(values, before: slot.widgetId, side: side)
+             } isTargeted: { hoverID = $0 ? slot.widgetId : nil }
+             .accessibilityElement(children: .contain)
+             .accessibilityLabel("\(definition.name) widget, \(slot.span.menuLabel)")
+--- a/EusoTrip/Views/Components/VINScannerSheet.swift
++++ b/EusoTrip/Views/Components/VINScannerSheet.swift
+@@ -75,7 +75,7 @@
+         .alert(isPresented: Binding(get: { decodeError != nil }, set: { _ in decodeError = nil })) {
+             Alert(
+                 title: Text("VIN decode failed"),
+-                message: Text(decodeError ?? "Unknown error"),
++                message: Text(decodeError ?? "Check the VIN. Scan it again."),
+                 dismissButton: .default(Text("OK"))
+             )
+         }
+--- a/EusoTrip/Views/Dispatch/400_DispatcherHome.swift
++++ b/EusoTrip/Views/Dispatch/400_DispatcherHome.swift
+@@ -363,7 +363,7 @@
+                 let watch = issues.filter { ($0.severity ?? "").lowercased() == "warning" || ($0.severity ?? "").lowercased() == "high" }.count
+                 HomeAttentionBar(counts: [
+                     HomeAttentionCount(count: critical, label: "Critical", color: Brand.danger),
+-                    HomeAttentionCount(count: watch, label: "Watch", color: Brand.warning),
++                    HomeAttentionCount(count: watch, label: "Review", color: Brand.warning),
+                     HomeAttentionCount(count: issues.count - critical - watch, label: "Info", color: Brand.info)
+                 ])
+                 ForEach(issues.prefix(3)) { issue in
+--- a/EusoTrip/Views/Dispatch/410_DispatcherExceptionTriage.swift
++++ b/EusoTrip/Views/Dispatch/410_DispatcherExceptionTriage.swift
+@@ -287,7 +287,7 @@
+             EusoSymbol("checkmark.seal.fill", size: 34)
+                 .font(.system(size: 34, weight: .semibold))
+                 .foregroundStyle(Brand.success)
+-            Text(filter == .resolved ? "Resolved exceptions are on the board" : "All clear")
++            Text(filter == .resolved ? "Resolved exceptions" : "No matching exceptions")
+                 .font(EType.bodyStrong).foregroundStyle(palette.textPrimary)
+             Text(filter == .resolved
+                  ? "\(stats.resolvedToday) cleared today. Open the board for the full audit trail."
+--- a/EusoTrip/Views/Driver/010_DriverHome.swift
++++ b/EusoTrip/Views/Driver/010_DriverHome.swift
+@@ -647,13 +647,13 @@
+                         } else {
+                             HomeEmptyRing(size: 76)
+                         }
+-                        Text("DRIVE LEFT")
++                        Text("DRIVE TIME LEFT")
+                             .font(EType.mono(.micro)).tracking(1.0)
+                             .foregroundStyle(palette.textSecondary)
+                     }
+                 }
+                 .buttonStyle(.plain)
+-                .accessibilityLabel("Drive left \(status?.drivingRemainingDisplay ?? "not available")")
++                .accessibilityLabel("Drive time left \(status?.drivingRemainingDisplay ?? "not available")")
+                 .accessibilityHint("Opens duty status")
+ 
+                 Button { showWalletSheet = true } label: {
+@@ -730,7 +730,7 @@
+                     Text("POST YOUR TRUCK")
+                         .font(EType.mono(.micro)).tracking(1.0)
+                         .foregroundStyle(palette.textSecondary)
+-                    Text("Offers come to you")
++                    Text("Receive load offers")
+                         .font(.system(size: 18, weight: .bold))
+                         .foregroundStyle(palette.textPrimary)
+                         .lineLimit(span == .half ? 2 : 1).minimumScaleFactor(0.8)
+@@ -1079,7 +1079,7 @@
+                         Text("POST YOUR TRUCK")
+                             .font(EType.micro).tracking(1.2)
+                             .foregroundStyle(Color.white.opacity(0.9))
+-                        Text("Offers come to YOU")
++                        Text("Receive load offers")
+                             .font(.system(size: 20, weight: .heavy))
+                             .foregroundStyle(.white)
+                         Text("Book in one tap · Brokers see your availability")
+@@ -3468,7 +3468,7 @@
+             EusoSymbol("location.slash.fill", size: 13)
+                 .font(.system(size: 13, weight: .semibold))
+                 .foregroundStyle(palette.textTertiary)
+-            Text("Enable location to see load intelligence near you.")
++            Text("Allow location access to see nearby loads.")
+                 .font(EType.caption)
+                 .foregroundStyle(palette.textSecondary)
+             Spacer(minLength: 0)
+@@ -3498,7 +3498,7 @@
+                 .font(.system(size: 13, weight: .regular))
+                 .foregroundStyle(palette.textTertiary)
+                 .symbolEffect(.pulse, options: .repeating)
+-            Text("Updating load intelligence…")
++            Text("Updating nearby loads…")
+                 .font(EType.caption)
+                 .foregroundStyle(palette.textSecondary)
+             Spacer(minLength: 0)
+@@ -3508,7 +3508,7 @@
+                     .foregroundStyle(palette.textSecondary)
+             }
+             .buttonStyle(.plain)
+-            .accessibilityLabel("Retry load intelligence")
++            .accessibilityLabel("Reload nearby loads")
+         }
+         .padding(.vertical, Space.s2)
+     }
+--- a/EusoTrip/Views/Driver/040_DischargeInProgress.swift
++++ b/EusoTrip/Views/Driver/040_DischargeInProgress.swift
+@@ -429,11 +429,11 @@
+                 .font(.system(size: 11, weight: .bold)).tracking(0.8)
+                 .foregroundStyle(palette.textTertiary)
+             Spacer()
+-            Text("ALL CLEAR")
++            Text("VERIFY CONDITIONS")
+                 .font(.system(size: 11, weight: .bold)).tracking(0.6)
+-                .foregroundStyle(Brand.success)
++                .foregroundStyle(palette.textSecondary)
+                 .padding(.horizontal, 6).padding(.vertical, 2)
+-                .overlay(Capsule().stroke(Brand.success.opacity(0.5), lineWidth: 1))
++                .overlay(Capsule().stroke(palette.textSecondary.opacity(0.5), lineWidth: 1))
+         }
+         .padding(Space.s3)
+         .background(palette.bgCard)
+--- a/EusoTrip/Views/Driver/043_DisconnectConfirmed.swift
++++ b/EusoTrip/Views/Driver/043_DisconnectConfirmed.swift
+@@ -191,7 +191,7 @@
+ 
+     private var allClearCopy: some View {
+         VStack(alignment: .leading, spacing: 4) {
+-            Text("ALL CLEAR")
++            Text("DISCONNECT CONFIRMED")
+                 .font(.system(size: 11, weight: .bold)).tracking(0.8)
+                 .foregroundStyle(palette.textTertiary)
+             Text(ctx.isHazmat ? "Hose stowed · connection capped" : "Trailer secured · Ready to depart")
+--- a/EusoTrip/Views/Driver/067A_DriverMeHubs.swift
++++ b/EusoTrip/Views/Driver/067A_DriverMeHubs.swift
+@@ -1040,8 +1040,10 @@
+     /// Screens that lay out their own two leaves on Regular (W1XP25 My
+     /// Bids: list beside the opened bid) are not paired with the hub.
+     private static let ownLeaves: Set<String> = ["107"]
+-    private var meLeaves: Bool {
+-        meSizeClass == .regular && screenStack.count > 1 && !Self.ownLeaves.contains(currentScreenId)
++    @State private var enoughSpace = false
++    @Environment(\.dynamicTypeSize) private var meTypeSize
++    private var wideMe: Bool {
++        enoughSpace && meSizeClass == .regular && !meTypeSize.isAccessibilitySize
+     }
+     private static let hubIds: Set<String> = ["067a", "067b", "067c", "067d", "067e", "067f", "067g"]
+ 
+@@ -1102,18 +1104,15 @@
+ 
+     @ViewBuilder
+     private var surfaceBody: some View {
+-        if meLeaves {
+-            EusoLeaves {
+-                screen(for: screenStack[screenStack.count - 2]).view(palette)
+-                    .id("driver-me-lead-\(screenStack[screenStack.count - 2])")
+-            } trailing: {
+-                current.view(palette)
+-                    .id("driver-me-\(currentScreenId)")
+-            }
+-        } else {
+-            current.view(palette)
+-                .id("driver-me-\(currentScreenId)")
+-        }
++        let parentId = screenStack.dropLast().last
++        EusoLeaves(split: wideMe && parentId != nil && !Self.ownLeaves.contains(currentScreenId)) {
++            if let parentId {
++                screen(for: parentId).view(palette).id("driver-me-lead-\(parentId)")
++            }
++        } trailing: {
++            current.view(palette).id("driver-me-\(currentScreenId)")
++        }
++        .observeEusoSplitSpace($enoughSpace)
+     }
+ 
+     var body: some View {
+@@ -1196,11 +1195,11 @@
+                 withAnimation(.easeInOut(duration: 0.22)) {
+                     if id == "067hub" {
+                         screenStack = ["067hub"]
+-                    } else if meSizeClass == .regular, Self.hubIds.contains(id) {
++                    } else if wideMe, Self.hubIds.contains(id) {
+                         // Regular: a section picked on the hub replaces the
+                         // open section on the trailing leaf.
+                         screenStack = ["067hub", id]
+-                    } else if meSizeClass == .regular, screenStack.count >= 3,
++                    } else if wideMe, screenStack.count >= 3,
+                               screenStack.last != id {
+                         // Regular: a leaf picked in the open section replaces
+                         // the trailing leaf; the section stays leading.
+--- a/EusoTrip/Views/Driver/092_MePermits.swift
++++ b/EusoTrip/Views/Driver/092_MePermits.swift
+@@ -109,7 +109,7 @@
+     private var needsAttentionSection: some View {
+         VStack(alignment: .leading, spacing: Space.s2) {
+             if !store.expiring.isEmpty {
+-                Text("NEEDS ATTENTION")
++                Text("EXPIRING PERMITS")
+                     .font(EType.micro)
+                     .tracking(1.3)
+                     .foregroundStyle(palette.textTertiary)
+--- a/EusoTrip/Views/Driver/107_MeMyBids.swift
++++ b/EusoTrip/Views/Driver/107_MeMyBids.swift
+@@ -279,7 +279,7 @@
+     private var listCard: some View {
+         let rows = shown
+         VStack(alignment: .leading, spacing: 0) {
+-            Text("\(Self.filters.first { $0.0 == filter }?.1.uppercased() ?? "ALL") · \(rows.count) SHOWN · YOUR MOVE FIRST")
++            Text("\(Self.filters.first { $0.0 == filter }?.1.uppercased() ?? "ALL") · \(rows.count) SHOWN · COUNTEROFFERS FIRST")
+                 .font(EType.mono(.micro)).tracking(0.8).foregroundStyle(palette.textSecondary).padding(.bottom, 8)
+             if rows.isEmpty {
+                 VStack(alignment: .leading, spacing: 8) {
+@@ -297,7 +297,7 @@
+ 
+     private func tag(_ s: String) -> (String, Color) {
+         switch bucket(s) {
+-        case "countered": return ("YOUR MOVE", Brand.warning)
++        case "countered": return ("COUNTEROFFER", Brand.warning)
+         case "pending": return ("PENDING", palette.textSecondary)
+         case "accepted": return ("ACCEPTED", Brand.success)
+         case "rejected": return (s.lowercased() == "expired" ? "EXPIRED" : "REJECTED", Brand.danger)
+--- a/EusoTrip/Views/Driver/109_MeBidDetail.swift
++++ b/EusoTrip/Views/Driver/109_MeBidDetail.swift
+@@ -125,7 +125,7 @@
+ 
+     private var statusLine: (String, Color) {
+         switch status {
+-        case "countered": return ("COUNTERED · YOUR MOVE", Brand.warning)
++        case "countered": return ("COUNTEROFFER", Brand.warning)
+         case "accepted", "auto_accepted": return ("ACCEPTED", Brand.success)
+         case "pending": return ("PENDING", Brand.warning)
+         case "rejected": return ("REJECTED", Brand.danger)
+--- a/EusoTrip/Views/Driver/110_MeAutoAcceptRules.swift
++++ b/EusoTrip/Views/Driver/110_MeAutoAcceptRules.swift
+@@ -154,7 +154,7 @@
+         }, message: {
+             if let s = store.lastAck { Text(s) }
+         })
+-        .alert("Auto-accept needs attention", isPresented: Binding(
++        .alert("Auto-accept error", isPresented: Binding(
+             get: { store.lastError != nil },
+             set: { if !$0 { store.lastError = nil } }
+         ), actions: {
+--- a/EusoTrip/Views/Driver/146_DriverInTransitCelM04.swift
++++ b/EusoTrip/Views/Driver/146_DriverInTransitCelM04.swift
+@@ -743,7 +743,7 @@
+     private var complianceCard: some View {
+         let unchecked = states.filter { $0.routePermitted == nil || $0.placardsMatch == nil }.count
+         let failing = states.filter { $0.routePermitted == false || $0.placardsMatch == false }.count
+-        let trailing: String? = states.isEmpty ? nil : (failing > 0 ? "\(failing) NEEDS A LOOK" : (unchecked > 0 ? "\(unchecked) NOT CHECKED" : "ALL CLEAR"))
++        let trailing: String? = states.isEmpty ? nil : (failing > 0 ? "\(failing) FAILED" : (unchecked > 0 ? "\(unchecked) NOT CHECKED" : "CHECKS PASSED"))
+         return card("ROUTE COMPLIANCE", "checkmark.shield", trailing: trailing, trailingTone: failing > 0 ? Brand.danger : (unchecked > 0 ? Brand.warning : Brand.success)) {
+             if states.isEmpty {
+                 Text("No state checks for this load.").font(.system(size: 14)).foregroundStyle(palette.textSecondary)
+--- a/EusoTrip/Views/Escort/600_EscortHome.swift
++++ b/EusoTrip/Views/Escort/600_EscortHome.swift
+@@ -354,7 +354,7 @@
+                     EusoSymbol("exclamationmark.triangle.fill", size: 11)
+                         .font(.system(size: 11, weight: .bold))
+                         .foregroundStyle(LinearGradient.diagonal)
+-                    Text("NEEDS YOUR ATTENTION")
++                    Text("ESCORT ALERTS")
+                         .font(.system(size: 11, weight: .bold)).tracking(0.8)
+                         .foregroundStyle(palette.textPrimary)
+                     Spacer()
+@@ -585,7 +585,7 @@
+         } else {
+             HomeAttentionBar(counts: [
+                 HomeAttentionCount(count: critical, label: "Critical", color: Brand.danger),
+-                HomeAttentionCount(count: watch, label: "Watch", color: Brand.warning),
++                HomeAttentionCount(count: watch, label: "Review", color: Brand.warning),
+                 HomeAttentionCount(count: rows.count - critical - watch, label: "Other", color: palette.textSecondary)
+             ])
+             ForEach(rows.prefix(3)) { row in
+--- a/EusoTrip/Views/Rail/001_RailShipperHome.swift
++++ b/EusoTrip/Views/Rail/001_RailShipperHome.swift
+@@ -241,20 +241,20 @@
+ 
+     private var attentionCard: some View {
+         HomeWidgetBox {
+-            HomeCardTitle(title: "Rail attention",
+-                          trailing: alertsRead.value.map { $0.isEmpty ? "All clear" : "\($0.count) open" },
++            HomeCardTitle(title: "Rail alerts",
++                          trailing: alertsRead.loading || alertsRead.error != nil ? nil : alertsRead.value.map { $0.isEmpty ? "0 open" : "\($0.count) open" },
+                           trailingColor: alerts.isEmpty ? Brand.success : Brand.danger)
+             if alertsRead.loading {
+                 HomeCardSkeleton(rows: 2)
+             } else if alertsRead.error != nil {
+-                HomeCardEmpty(text: "Attention isn't available right now")
++                HomeCardEmpty(text: "Rail alerts are unavailable. Refresh the list.")
+             } else if alerts.isEmpty {
+-                HomeCardEmpty(text: "Nothing needs attention.")
++                HomeCardEmpty(text: "No rail alerts.")
+             } else {
+                 let danger = alerts.filter { ($0.severity ?? "").lowercased() == "danger" }.count
+                 HomeAttentionBar(counts: [
+                     HomeAttentionCount(count: danger, label: "Critical", color: Brand.danger),
+-                    HomeAttentionCount(count: alerts.count - danger, label: "Watch", color: Brand.warning)
++                    HomeAttentionCount(count: alerts.count - danger, label: "Review", color: Brand.warning)
+                 ])
+                 ForEach(Array(alerts.prefix(3).enumerated()), id: \.element.id) { idx, r in
+                     if idx > 0 { HomeDivider() }
+--- a/EusoTrip/Views/Rail/707_RailVerifiedReceiverGate.swift
++++ b/EusoTrip/Views/Rail/707_RailVerifiedReceiverGate.swift
+@@ -213,7 +213,7 @@
+                 pihPlacard
+                 VStack(alignment: .leading, spacing: 4) {
+                     Text("Receiver not yet verified").font(.system(size: 15, weight: .bold)).foregroundStyle(palette.textPrimary)
+-                    Text("\(checks.count - clearedCount) of \(checks.count) verified-receiver checks pending. Car cannot be released until all clear.")
++                    Text("\(checks.count - clearedCount) of \(checks.count) verified-receiver checks pending. Release is blocked until all checks pass.")
+                         .font(.system(size: 11)).foregroundStyle(palette.textSecondary).fixedSize(horizontal: false, vertical: true)
+                     Text("Consignee · \(consigneeDisplay)").font(.system(size: 10, design: .monospaced)).foregroundStyle(palette.textTertiary).lineLimit(1)
+                 }
+--- a/EusoTrip/Views/Shipper/200_ShipperHome.swift
++++ b/EusoTrip/Views/Shipper/200_ShipperHome.swift
+@@ -121,7 +121,7 @@
+     /// shipper tile is span-aware (reads `\.homeWidgetSpan`), so all three
+     /// sizes are offered. `.full` is always the seed.
+     // 2026-12-07 port of W1MT09: Post a load, Weather, the on-time
+-    // instrument, Active loads, ESANG's brief, Shipment attention, news.
++    // instrument, Active loads, ESANG's brief, Load alerts, news.
+     private let shipperWidgetIDs = [
+         "shipper_actions", "weather", "spend_summary", "activeLoads", "esang", "attention_alerts", "news"
+     ]
+@@ -215,11 +215,11 @@
+         unread.refresh()  // EUSO-2057: kicks UnreadMessageStore -> messaging.getUnreadCount
+     }
+ 
+-    /// W1MT09 header line: loads moving and how many need you.
++    /// W1MT09 header line: active load and alert counts.
+     private var shipperHeaderLine: String? {
+         var parts: [String] = []
+-        if let stats = dashboard.state.value ?? nil { parts.append("\(stats.activeLoads) loads moving") }
+-        if case .loaded(let rows) = alerts.state { parts.append("\(rows.count) need\(rows.count == 1 ? "s" : "") you") }
++        if let stats = dashboard.state.value ?? nil { parts.append("Active loads \(stats.activeLoads)") }
++        if case .loaded(let rows) = alerts.state { parts.append("Load alerts \(rows.count)") }
+         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+     }
+ 
+@@ -337,7 +337,7 @@
+         }()
+         // Attention count from `shippers.getLoadsRequiringAttention`; not loaded → "—".
+         let attentionText: String = {
+-            if case .loaded(let rows) = alerts.state { return "\(rows.count) need attention" }
++            if case .loaded(let rows) = alerts.state { return "Load alerts \(rows.count)" }
+             return "—"
+         }()
+         return "\(company) · \(totalText) · \(attentionText)"
+@@ -446,7 +446,7 @@
+                             Text("Post a load")
+                                 .font(.system(size: 20, weight: .bold))
+                                 .foregroundStyle(palette.textPrimary)
+-                            Text("offers come to you")
++                            Text("Request bids")
+                                 .font(EType.mono(.micro)).tracking(0.6)
+                                 .foregroundStyle(palette.textSecondary)
+                         }
+@@ -1216,23 +1216,29 @@
+     @ViewBuilder
+     private func spendSummaryWidget(_ span: HomeWidgetSpan) -> some View {
+         // W1MT09 lower instrument: on-time ring, committed this month,
+-        // needs you, then active loads with post / capacity / voice.
++        // load alerts, then active loads with post / capacity / voice.
+         Group {
+             if case .error(let e) = dashboard.state {
+                 HomeWidgetBox { HomeCardError(message: e.eusoUserCopy) { Task { await dashboard.refresh() } } }
+             } else {
+                 let stats: ShipperAPI.DashboardStats? = { if case .loaded(let s?) = dashboard.state { return s }; return nil }()
+                 let onTime: Double? = stats.map { resolvedOnTimeRate($0) }.flatMap { $0 > 0 ? min($0 > 1 ? $0 / 100 : $0, 1) : nil }
+-                let needsYou: String? = { if case .loaded(let rows) = alerts.state { return "\(rows.count)" }; if case .empty = alerts.state { return "0" }; return nil }()
++                let alertCount: String? = { if case .loaded(let rows) = alerts.state { return "\(rows.count)" }; if case .empty = alerts.state { return "0" }; return nil }()
+                 HomeInstrument(
+                     ringValue: onTime,
+                     ringCaption: "On time",
+                     figures: [
+-                        HomeFigure(label: "Committed · month", value: stats.map { dollars($0.totalSpendThisMonth) }, accent: Brand.info),
+-                        HomeFigure(label: "Needs you", value: needsYou, accent: Brand.danger)
++                        HomeFigure(label: "Committed this month", value: stats.map { dollars($0.totalSpendThisMonth) }, accent: Brand.info),
++                        HomeFigure(label: "Load alerts", value: alertCount, accent: Brand.danger)
+                     ],
+-                    footerLabel: "Active loads",
+-                    footerValue: stats.map { "\($0.activeLoads) moving · \($0.pendingBids) bids open" },
++                    footerLabel: "Loads and bids",
++                    footerValue: stats.map { summary in
++                        if case .loaded(let rows) = alerts.state,
++                           rows.filter({ $0.issue.lowercased() == "pending bids" }).count > summary.pendingBids {
++                            return "Open bid count unavailable"
++                        }
++                        return "Active \(summary.activeLoads) · Open bids \(summary.pendingBids)"
++                    },
+                     footerSymbol: "shippingbox",
+                     actions: [
+                         HomeAction(symbol: "plus", accessibilityLabel: "Post a load") {
+@@ -1338,27 +1344,28 @@
+     @ViewBuilder
+     private func attentionAlertsWidget(_ span: HomeWidgetSpan) -> some View {
+         HomeWidgetBox {
+-            HomeCardTitle(title: "Shipment attention")
++            HomeCardTitle(title: "Load alerts")
+             switch alerts.state {
+             case .loading:
+                 HomeCardSkeleton()
+             case .loaded(let rows):
+                 if rows.isEmpty {
+-                    HomeCardEmpty(text: "No loads need attention.")
++                    HomeCardEmpty(text: "No load alerts.")
+                 } else {
+-                    let critical = rows.filter { $0.severity.lowercased() == "critical" }.count
+-                    let watch = rows.filter { $0.severity.lowercased() == "warning" }.count
+-                    let onPlan: Int? = { if case .loaded(let s?) = dashboard.state { return max(s.activeLoads - rows.count, 0) }; return nil }()
++                    let noBids = rows.filter { $0.issue.lowercased() == "no bids" }.count
++                    let pending = rows.filter { $0.issue.lowercased() == "pending bids" }.count
++                    let other = rows.count - noBids - pending
+                     HomeAttentionBar(counts: [
+-                        HomeAttentionCount(count: critical, label: "Critical", color: Brand.danger),
+-                        HomeAttentionCount(count: watch + (rows.count - critical - watch), label: "Watch", color: Brand.warning)
+-                    ] + (onPlan.map { [HomeAttentionCount(count: $0, label: "On plan", color: Brand.success)] } ?? []))
++                        HomeAttentionCount(count: noBids, label: "No bids", color: Brand.danger),
++                        HomeAttentionCount(count: pending, label: "Pending bids", color: Brand.warning),
++                        HomeAttentionCount(count: other, label: "Other alerts", color: Brand.info)
++                    ].filter { $0.count > 0 })
+                     ForEach(rows.prefix(span == .compact ? 1 : 3)) { r in
+                         attentionRow(loadId: r.id, meta: "\(r.loadNumber) · \(r.message)", title: r.issue.uppercased())
+                     }
+                 }
+             case .empty:
+-                HomeCardEmpty(text: "No loads need attention.")
++                HomeCardEmpty(text: "No load alerts.")
+             case .error(let e):
+                 HomeCardError(message: e.eusoUserCopy) { Task { await alerts.refresh() } }
+             }
+--- a/EusoTrip/Views/Shipper/201_ShipperLoads.swift
++++ b/EusoTrip/Views/Shipper/201_ShipperLoads.swift
+@@ -248,7 +248,7 @@
+ // shippers.getLoadsRequiringAttention.
+ 
+ private enum LoadsTab: String, CaseIterable, Identifiable {
+-    case needs = "Needs you", posted = "Posted", scheduled = "Scheduled", moving = "In transit", past = "Past", all = "All"
++    case needs = "For review", posted = "Posted", scheduled = "Scheduled", moving = "In transit", past = "Past", all = "All"
+     var id: String { rawValue }
+ }
+ 
+@@ -425,7 +425,7 @@
+             if case .loaded = loads.state {
+                 let n = all.filter(needsYou).count
+                 HStack(alignment: .firstTextBaseline, spacing: 10) {
+-                    Text(n == 0 ? "Nothing needs you" : "\(n) need\(n == 1 ? "s" : "") you")
++                    Text(n == 0 ? "No loads require review" : "Loads for review \(n)")
+                         .font(.system(size: 34, weight: .bold)).tracking(-0.5).foregroundStyle(palette.textPrimary)
+                         .lineLimit(1).minimumScaleFactor(0.7)
+                     Text("of the \(all.count) loads shown").font(.system(size: 15)).foregroundStyle(palette.textSecondary)
+--- a/EusoTrip/Views/Shipper/204_ShipperPostLoad.swift
++++ b/EusoTrip/Views/Shipper/204_ShipperPostLoad.swift
+@@ -9485,7 +9485,7 @@
+     static func humanizePostError(_ raw: String) -> String {
+         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+         if trimmed.isEmpty {
+-            return "Something went wrong posting this load. Please try again."
++            return "The app could not confirm the post. Check My Loads before you post again."
+         }
+ 
+         // Only intercept machine-shaped payloads — a JSON array/object
+--- a/EusoTrip/Views/Shipper/206_ShipperSettlements.swift
++++ b/EusoTrip/Views/Shipper/206_ShipperSettlements.swift
+@@ -281,8 +281,8 @@
+         }
+         if let dis = disputed(d).first { bits.append("\(dis.loadNumber ?? "One load") has a line disputed.") }
+         if !paying(d).isEmpty { bits.append("\(paying(d).count) being paid now.") }
+-        if let f = failed(d).first { bits.append("\(f.loadNumber ?? "One payment") didn't pay. Open it to try again.") }
+-        if bits.isEmpty { return d.settlements.isEmpty ? "No carrier has billed a delivered load yet." : "Nothing is waiting on you." }
++        if let f = failed(d).first { bits.append("Payment failed for \(f.loadNumber ?? "one settlement"). Check the payment status before you try again.") }
++        if bits.isEmpty { return d.settlements.isEmpty ? "No settlements found." : "No settlements await approval." }
+         return bits.joined(separator: " ")
+     }
+ 
+--- a/EusoTrip/Views/Shipper/222_ShipperLiveTracking.swift
++++ b/EusoTrip/Views/Shipper/222_ShipperLiveTracking.swift
+@@ -345,7 +345,7 @@
+                 HStack(alignment: .firstTextBaseline, spacing: 10) {
+                     Text("\(store.loads.count)").font(.system(size: 44, weight: .bold)).monospacedDigit()
+                         .foregroundStyle(palette.textPrimary)
+-                    Text("load\(store.loads.count == 1 ? "" : "s") moving\(needs > 0 ? " · \(needs) need\(needs == 1 ? "s" : "") you" : "")")
++                    Text("load\(store.loads.count == 1 ? "" : "s") moving\(needs > 0 ? " · Loads with alerts \(needs)" : "")")
+                         .font(.system(size: 16)).foregroundStyle(palette.textSecondary)
+                 }
+                 Text(sentence)
+@@ -448,7 +448,7 @@
+                 Text("MOVING · \(store.loads.count) LOAD\(store.loads.count == 1 ? "" : "S")")
+                     .font(.system(size: 12, weight: .bold)).tracking(1.0).foregroundStyle(palette.textSecondary)
+                 Spacer()
+-                Text("needs you first, then by arrival").font(.system(size: 12)).foregroundStyle(palette.textTertiary)
++                Text("Alerts first, then arrival time").font(.system(size: 12)).foregroundStyle(palette.textTertiary)
+             }
+             .padding(.bottom, 8)
+             ForEach(ordered) { l in
+--- a/EusoTrip/Views/Shipper/224_ShipperPartnerDirectory.swift
++++ b/EusoTrip/Views/Shipper/224_ShipperPartnerDirectory.swift
+@@ -514,7 +514,7 @@
+                         .font(.system(size: 12, weight: .bold)).tracking(1.0)
+                         .foregroundStyle(palette.textSecondary)
+                     Spacer()
+-                    Text("what needs you first").font(.system(size: 13)).foregroundStyle(palette.textTertiary)
++                    Text("By status, then name").font(.system(size: 13)).foregroundStyle(palette.textTertiary)
+                 }
+                 .padding(.bottom, 8)
+                 ForEach(visible, id: \.id) { p in
+@@ -741,9 +741,12 @@
+         default: break
+         }
+         switch (p.agreementStatus ?? "").lowercased() {
+-        case "pending_signature", "sent", "pending": return Word(kind: .sign, text: "Needs your signature")
++        case "pending_signature": return Word(kind: .sign, text: "Signature pending")
++        case "sent": return Word(kind: .sign, text: "Agreement sent")
++        case "pending": return Word(kind: .sign, text: "Agreement pending")
+         case "pending_review", "negotiating": return Word(kind: .sign, text: "Agreement in review")
+-        case "expiring", "renewed": return Word(kind: .ending, text: "Agreement ending")
++        case "renewed": return Word(kind: .signed, text: "Agreement renewed")
++        case "expiring": return Word(kind: .ending, text: "Agreement ending")
+         case "expired": return Word(kind: .ending, text: "Agreement expired")
+         case "active", "signed", "executed": return Word(kind: .signed, text: "Agreement signed")
+         case "": return Word(kind: .none, text: "No agreement on file")
+--- a/EusoTrip/Views/Shipper/435_PartnerAgreements.swift
++++ b/EusoTrip/Views/Shipper/435_PartnerAgreements.swift
+@@ -328,7 +328,7 @@
+ 
+     private func columnLabel(_ id: String) -> String {
+         switch id {
+-        case "awaitingMe":    return "YOUR MOVE"
++        case "awaitingMe":    return "FOR REVIEW"
+         case "awaitingOther": return "AWAITING OTHER"
+         case "signed":        return "SIGNED"
+         default:              return id.uppercased()
+--- a/EusoTrip/Views/Terminal/700_TerminalHome.swift
++++ b/EusoTrip/Views/Terminal/700_TerminalHome.swift
+@@ -653,7 +653,7 @@
+                     EusoSymbol("exclamationmark.triangle.fill", size: 11)
+                         .font(.system(size: 11, weight: .bold))
+                         .foregroundStyle(LinearGradient.diagonal)
+-                    Text("NEEDS YOUR ATTENTION")
++                    Text("TERMINAL ALERTS")
+                         .font(.system(size: 11, weight: .bold)).tracking(0.8)
+                         .foregroundStyle(palette.textPrimary)
+                     Spacer()
+@@ -897,7 +897,7 @@
+         } else {
+             HomeAttentionBar(counts: [
+                 HomeAttentionCount(count: critical, label: "Critical", color: Brand.danger),
+-                HomeAttentionCount(count: watch, label: "Watch", color: Brand.warning),
++                HomeAttentionCount(count: watch, label: "Review", color: Brand.warning),
+                 HomeAttentionCount(count: rows.count - critical - watch, label: "Other", color: palette.textSecondary)
+             ])
+             ForEach(rows.prefix(3)) { row in
+--- a/EusoTrip/Views/V2/Catalyst/CA60_AssetTracking.swift
++++ b/EusoTrip/Views/V2/Catalyst/CA60_AssetTracking.swift
+@@ -83,7 +83,7 @@
+         case "transit_exception":
+             return ("Transit exception", "\(load) is marked with a transit exception\(num("remainingMiles").map { ", \(Int($0)) mi from delivery" } ?? "").")
+         default:
+-            return ("Needs a look", "\(load) has an alert.")
++            return ("Tracking alert", "\(load) has an alert.")
+         }
+     }
+ }
+@@ -165,12 +165,12 @@
+     }
+ 
+     @ViewBuilder private var alertsCard: some View {
+-        MESubjectCard(title: "ALERTS", tag: "\(model.alerts.count) OPEN", tagColor: model.alerts.isEmpty ? Brand.success : Brand.warning) {
++        MESubjectCard(title: "ALERTS", tag: model.alertError == nil && !model.loading ? "\(model.alerts.count) OPEN" : nil, tagColor: model.alerts.isEmpty ? Brand.success : Brand.warning) {
+             VStack(alignment: .leading, spacing: 12) {
+                 if let e = model.alertError {
+                     LSStatusBox(title: "Alerts unavailable", detail: e, color: Brand.warning, actions: [("Try again", { Task { await model.load() } })])
+-                } else if model.alerts.isEmpty {
+-                    Text("Nothing needs a look. Loads on the road are on their routes and outside restricted areas.")
++                } else if !model.loading && model.alerts.isEmpty {
++                    Text("No open tracking alerts.")
+                         .font(.system(size: 15)).foregroundStyle(palette.textSecondary).fixedSize(horizontal: false, vertical: true)
+                 }
+                 ForEach(model.alerts) { a in
+--- a/EusoTrip/Views/V2/Dispatch/DS10_DispatchDesk.swift
++++ b/EusoTrip/Views/V2/Dispatch/DS10_DispatchDesk.swift
+@@ -190,8 +190,8 @@
+         let delivered = s[.delivered]?.count ?? 0
+         var parts: [String] = []
+         if let first = toAnswer.first {
+-            parts.append("The first, \(first.name)\(first.broker.map { " from \($0)" } ?? "")\(first.expiresInMinutes.map { ", picks up in \(Self.span($0))" } ?? "").")
+-        } else { parts.append("No tender is waiting on you.") }
++            parts.append("Tender for \(first.name)\(first.broker.map { " from \($0)" } ?? "")\(first.expiresInMinutes.map { ", expires in \(Self.span($0))" } ?? "").")
++        } else { parts.append(model.tenders == nil ? "Tenders unavailable." : "No pending tenders.") }
+         parts.append(moving == 0 ? "No load is moving." : "\(moving) \(moving == 1 ? "load is" : "loads are") moving.")
+         parts.append("\(delivered) delivered today.")
+         return parts.joined(separator: " ")
+--- a/EusoTrip/Views/V2/Loads/DL10_DriverMyLoads.swift
++++ b/EusoTrip/Views/V2/Loads/DL10_DriverMyLoads.swift
+@@ -52,7 +52,7 @@
+             failedAt = Date()
+             return
+         }
+-        active = ra ?? active; pending = rp ?? pending; completed = rc ?? completed; bids = rb?.bids ?? bids
++        active = ra; pending = rp; completed = rc; bids = rb?.bids
+         loaded = true; failedAt = nil; updatedAt = Date()
+     }
+ 
+@@ -154,13 +154,15 @@
+         let l = model.inHand
+         var parts: [String] = []
+         if let l { parts.append("\(l.origin) to \(l.destination)\(LSFormat.dayTime(l.deliveryDate).map { ", due \($0)" } ?? "").") }
+-        let t = model.pending?.count ?? 0, c = model.counters.count
+-        if t > 0 { parts.append("\(t) \(t == 1 ? "tender is" : "tenders are") waiting on you.") }
+-        if c > 0 { parts.append("\(c) \(c == 1 ? "bid has" : "bids have") a counter offer for you to review.") }
+-        if l == nil && t == 0 && c == 0 { parts.append("Nothing is assigned to you, you have no tenders to answer and no open bids. Loads you win or accept show here.") }
+-        return MESubjectCard(title: "YOUR WORK", tag: model.failedAt != nil ? "AS LOADED" : nil, tagColor: Brand.warning) {
++        parts.append(model.pending.map { "Pending tenders \($0.count)." } ?? "Tenders unavailable.")
++        if model.bids != nil {
++            parts.append("Pending bids \(model.openBids.count). Counteroffers \(model.counters.count).")
++        } else {
++            parts.append("Bids unavailable.")
++        }
++        return MESubjectCard(title: "YOUR WORK", tag: model.failedAt != nil ? "SAVED DATA" : nil, tagColor: Brand.warning) {
+             VStack(alignment: .leading, spacing: 10) {
+-                Text(l.map { "\(stageWord($0.status)) \($0.loadNumber)" } ?? "No loads yet").font(.system(size: 28, weight: .bold)).foregroundStyle(palette.textPrimary)
++                Text(l.map { "\(stageWord($0.status)) \($0.loadNumber)" } ?? (model.active == nil ? "Assignments unavailable" : "No active loads")).font(.system(size: 28, weight: .bold)).foregroundStyle(palette.textPrimary)
+                 Text(parts.joined(separator: " ")).font(.system(size: 16)).foregroundStyle(palette.textPrimary).fixedSize(horizontal: false, vertical: true)
+                 runSheet
+                 if let l {
+@@ -244,7 +246,7 @@
+     @ViewBuilder private var listCard: some View {
+         switch bucket {
+         case .assigned: loadList("ASSIGNED TO YOU", model.active, empty: "Nothing is assigned to you right now.")
+-        case .tenders: loadList("TENDERS TO ANSWER", model.pending, empty: "No tenders are waiting on you.")
++        case .tenders: loadList("TENDERS TO ANSWER", model.pending, empty: "No pending tenders.")
+         case .completed: loadList("DELIVERED", model.completed, empty: "No completed loads yet.")
+         case .bids: bidList
+         }
+--- a/EusoTrip/Views/V2/Loads/LS21_PostLoadSections.swift
++++ b/EusoTrip/Views/V2/Loads/LS21_PostLoadSections.swift
+@@ -547,7 +547,7 @@
+                     LSRow(label: "Sent to", value: engine.audienceLine.replacingOccurrences(of: "Post to ", with: "").capitalizedFirst)
+                     LSRow(label: "Lane", value: "\(engine.origin.short) to \(engine.destination.short)")
+                     if let rp = ack.routePlanning, !rp.operational {
+-                        Text("Route planning needs attention. Open the load to see what's missing.")
++                        Text("The route plan is incomplete. Open the load to review it.")
+                             .font(.system(size: 13)).foregroundStyle(Brand.warning)
+                     }
+                 }
+--- a/EusoTrip/Views/V2/Loads/LS40_MyLoads.swift
++++ b/EusoTrip/Views/V2/Loads/LS40_MyLoads.swift
+@@ -19,7 +19,7 @@
+     var id: String { rawValue }
+     var name: String {
+         switch self {
+-        case .needsYou: return "Needs you"
++        case .needsYou: return "For review"
+         case .drafts: return "Drafts"
+         case .open: return "Open for carriers"
+         case .booked: return "Booked"
+--- a/EusoTrip/Views/V2/Loads/LS50_CarrierMyBids.swift
++++ b/EusoTrip/Views/V2/Loads/LS50_CarrierMyBids.swift
+@@ -241,7 +241,7 @@
+         return VStack(alignment: .leading, spacing: 12) {
+             HStack(spacing: 6) {
+                 EusoSymbol("exclamationmark.triangle", size: 13).foregroundStyle(Brand.warning)
+-                Text("YOUR MOVE · \(row.loadNumber)").font(.system(size: 12, weight: .bold)).tracking(0.8).foregroundStyle(Brand.warning)
++                Text("COUNTEROFFER · \(row.loadNumber)").font(.system(size: 12, weight: .bold)).tracking(0.8).foregroundStyle(Brand.warning)
+             }
+             Text(LSFormat.money(theirs, row.currency))
+                 .font(.system(size: 44, weight: .bold, design: .rounded))
+@@ -277,7 +277,7 @@
+ 
+     private var activeCard: some View {
+         LSCard(icon: "hand.raised", title: "ACTIVE · \(model.active.count)",
+-               tag: model.yourMove.isEmpty ? nil : "\(model.yourMove.count) YOUR MOVE", tagColor: Brand.warning) {
++               tag: model.yourMove.isEmpty ? nil : "\(model.yourMove.count) COUNTEROFFERS", tagColor: Brand.warning) {
+             if model.active.isEmpty {
+                 Text("No open bids.").font(.system(size: 14)).foregroundStyle(palette.textSecondary)
+             } else {
+@@ -354,7 +354,7 @@
+ 
+     private func statusWord(_ row: LSBidRow) -> String {
+         switch row.status {
+-        case "countered": return row.isYourMove ? "COUNTERED · YOUR MOVE" : "COUNTERED"
++        case "countered": return row.isYourMove ? "REVIEW COUNTEROFFER" : "COUNTERED"
+         case "pending": return "PENDING"
+         case "accepted", "auto_accepted":
+             return "ACCEPTED" + (LSFormat.date(row.bid.respondedAt).map { " \($0.formatted(date: .abbreviated, time: .shortened).uppercased())" } ?? "")
+--- a/EusoTrip/Views/V2/Loads/LS61_BulkModel.swift
++++ b/EusoTrip/Views/V2/Loads/LS61_BulkModel.swift
+@@ -374,7 +374,7 @@
+     func postReady() async {
+         working("Posting")
+         defer { done() }
+-        var posted = 0, held = 0
++        var posted = 0, held = 0, unconfirmed = 0
+         for i in rows.indices where rows[i].included && rows[i].state == .ready {
+             rows[i].state = .posting
+             workLabel = "Posting line \(rows[i].line)"
+@@ -388,12 +388,12 @@
+             if let ack = e.submitter.posted {
+                 rows[i].state = .posted(loadNumber: ack.loadNumber, id: ack.id); posted += 1
+             } else {
+-                rows[i].state = .failed(Self.why(e)); held += 1
+-            }
+-        }
+-        notice = held == 0
++                rows[i].state = .failed(Self.why(e)); unconfirmed += 1
++            }
++        }
++        notice = held == 0 && unconfirmed == 0
+             ? ("\(posted) load\(posted == 1 ? "" : "s") posted.", false)
+-            : ("\(posted) posted. \(held) need\(held == 1 ? "s" : "") attention. Open each one to see why.", held > 0 && posted == 0)
++            : ("Posted \(posted). Blocked before submission \(held). Unconfirmed \(unconfirmed). Check each load before you post again.", true)
+     }
+ 
+     private static func why(_ e: LSPostLoadEngine) -> String {
+--- a/EusoTrip/Views/V2/Loads/LS62_BulkPostScreen.swift
++++ b/EusoTrip/Views/V2/Loads/LS62_BulkPostScreen.swift
+@@ -46,7 +46,7 @@
+             VStack(alignment: .leading, spacing: 16) {
+                 header
+                 if let n = model.notice {
+-                    LSStatusBox(title: n.failed ? "Needs attention" : "Done", detail: n.text,
++                    LSStatusBox(title: n.failed ? "Review load results" : "Load update", detail: n.text,
+                                 color: n.failed ? Brand.warning : Brand.success,
+                                 actions: [("OK", { model.notice = nil })])
+                 }
+--- a/EusoTrip/Views/V2/Me/ME20_DispatchMe.swift
++++ b/EusoTrip/Views/V2/Me/ME20_DispatchMe.swift
+@@ -160,7 +160,7 @@
+         if model.loading && model.updatedAt == nil { return nil }
+         if model.error != nil && model.updatedAt == nil { return ("Unknown", palette.textSecondary) }
+         let exceptions = model.flights.filter(\.isException).count
+-        if exceptions > 0 { return ("\(exceptions) need you", Brand.warning) }
++        if exceptions > 0 { return ("Exceptions \(exceptions)", Brand.warning) }
+         return ("\(model.flights.count) in flight", Brand.success)
+     }
+ 
+--- a/EusoTrip/Views/Vessel/001_VesselShipperHome.swift
++++ b/EusoTrip/Views/Vessel/001_VesselShipperHome.swift
+@@ -214,10 +214,10 @@
+         if loading { return "Loading vessel bookings" }
+         if loadError != nil { return "Ocean overview didn't load" }
+         let active = dash?.activeBookings ?? bookings.count
+-        if active == 0 { return "No booking afloat" }
++        if active == 0 { return "No active bookings" }
+         var facts = ["\(active) active"]
+         if let teu = dash?.teuAfloat { facts.append("\(teu) TEU afloat") }
+-        facts.append(attention.isEmpty ? "none held" : "\(attention.count) need you")
++        facts.append("Alerts \(attention.count)")
+         return facts.joined(separator: " · ")
+     }
+ 
+@@ -293,15 +293,15 @@
+ 
+     private var attentionCard: some View {
+         HomeWidgetBox {
+-            HomeCardTitle(title: "ETA watch",
+-                          trailing: loading ? nil : (attention.isEmpty ? "All clear" : "\(attention.count) open"),
++            HomeCardTitle(title: "Vessel alerts",
++                          trailing: loading || loadError != nil ? nil : (attention.isEmpty ? "0 open" : "\(attention.count) open"),
+                           trailingColor: attention.isEmpty ? Brand.success : Brand.danger)
+             if loading {
+                 HomeCardSkeleton(rows: 2)
+             } else if loadError != nil {
+-                HomeCardEmpty(text: "ETA watch isn't available right now")
++                HomeCardEmpty(text: "Vessel alerts are unavailable. Refresh the list.")
+             } else if attention.isEmpty {
+-                HomeCardEmpty(text: "Nothing needs attention.")
++                HomeCardEmpty(text: "No vessel alerts.")
+             } else {
+                 let holds = attention.filter { $0.kind == .danger }.count
+                 HomeAttentionBar(counts: [
+--- a/EusoTrip Pulse Watch App/Views/DispatcherBoardView.swift
++++ b/EusoTrip Pulse Watch App/Views/DispatcherBoardView.swift
+@@ -118,7 +118,7 @@
+                     .frame(maxWidth: .infinity, alignment: .leading)
+ 
+                 // Honest state ladder: a transport/auth failure paints
+-                // an error banner — "All clear." is reserved for a
++                // an error banner — "No dispatch exceptions." is reserved for a
+                 // successful pull that genuinely returned zero rows.
+                 if let err = store.lastError, !store.hasLoadedOnce {
+                     HStack(spacing: 4) {
+@@ -132,7 +132,7 @@
+                     .padding(6)
+                     .background(Color.orange.opacity(0.18), in: RoundedRectangle(cornerRadius: R.sm))
+                 } else if store.exceptions.isEmpty && store.hasLoadedOnce {
+-                    Text("All clear.")
++                    Text("No dispatch exceptions.")
+                         .font(.system(size: 12))
+                         .foregroundStyle(.secondary)
+                         .padding(.vertical, 20)
+@@ -172,7 +172,7 @@
+         .navigationTitle("Board")
+         .task { await store.refresh(auth: auth) }
+         // Re-fetch the moment pairing lands — a cold launch before the
+-        // auth mirror used to leave "All clear." on screen forever.
++        // auth mirror used to leave "No dispatch exceptions." on screen forever.
+         .onChange(of: auth.isSignedIn) { _, signedIn in
+             guard signedIn else { return }
+             Task { await store.refresh(auth: auth) }
