@@ -1219,7 +1219,7 @@ extension DriverHaulHubBody {
         }
         waysCard("WHAT COUNTS NOW", icon: "scope", rows: item.destinations.map { id in
             switch id {
-            case "061": return ("scope", "Missions", missionCounts.map { "\($0.done) of \($0.total) counted this week" }, id)
+            case "061": return ("scope", "Missions", missionSummary, id)
             case "062": return ("rosette", "Badges", "Verified achievements", id)
             case "064": return ("chart.bar", "Leaderboard", "Choose whether to appear", id)
             default: return ("creditcard", "EusoWallet", "Your pay", id)
@@ -1230,25 +1230,54 @@ extension DriverHaulHubBody {
     }
 }
 
+private struct DriverHaulWeekCounts: Decodable {
+    let userId: Int
+    let country: String?
+    let countryKnown: Bool
+    let countryCounted: Bool
+    let missionsCounted: Int?
+    let missionsTotal: Int?
+
+    func summary(for owner: Int) -> String? {
+        guard owner == userId, owner > 0 else { return nil }
+        if !countryKnown && !countryCounted && country == nil {
+            return "Check the country in your profile."
+        }
+        guard countryKnown else { return nil }
+        if !countryCounted && (country == "CA" || country == "MX") {
+            return "Missions do not count in this country yet."
+        }
+        guard countryCounted, country == "US",
+              let done = missionsCounted, let total = missionsTotal,
+              done >= 0, total >= done else { return nil }
+        return "\(done) of \(total) counted this week"
+    }
+}
+
 struct DriverHaulHubBody: View {
     let held: DriverHaulAvailability
     @Environment(\.palette) private var palette
     @EnvironmentObject private var session: EusoTripSession
-    private struct Counts: Decodable {
-        let missionsCounted: Int
-        let missionsTotal: Int
+    @State private var result: (owner: EusoTripSession.AuthenticatedScope, summary: String)?
+    @State private var requestID = UUID()
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var missionSummary: String? {
+        guard let result, result.owner == session.authenticatedScope else { return nil }
+        return result.summary
     }
-    @State private var result: (owner: AuthUser, counts: Counts)?
-    private var missionCounts: (done: Int, total: Int)? {
-        guard let result, session.phase == .signedIn, result.owner == session.user else { return nil }
-        return (result.counts.missionsCounted, result.counts.missionsTotal)
-    }
-    private func readCounts() async {
-        guard held.destinations.contains("061"), session.phase == .signedIn,
-              let user = session.user, user.role.uppercased() == "DRIVER" else { return }
-        let counts: Counts? = try? await EusoTripAPI.shared.queryNoInput("gamification.getWeekRoad")
-        guard !Task.isCancelled, session.user == user else { return }
-        result = counts.map { (owner: user, counts: $0) }
+
+    @MainActor private func readCounts() async {
+        let request = UUID()
+        requestID = request
+        result = nil
+        guard scenePhase == .active, held.destinations.contains("061"),
+              let owner = session.authenticatedScope, owner.role.uppercased() == "DRIVER",
+              let userID = Int(owner.userID), userID > 0 else { return }
+        let counts: DriverHaulWeekCounts? = try? await EusoTripAPI.shared.query(
+            "gamification.getWeekRoad", input: ["expectedUserId": userID])
+        guard !Task.isCancelled, requestID == request, session.authenticatedScope == owner else { return }
+        result = (owner, counts?.summary(for: userID) ?? "Weekly progress is unavailable. Pull down to retry.")
     }
 
     private func open(_ id: String) {
@@ -1283,7 +1312,8 @@ struct DriverHaulHubBody: View {
             }
             .padding(.horizontal, Space.s4).padding(.top, 8)
         }
-        .task(id: session.user) { await readCounts() }
+        .task(id: session.authenticatedScope) { await readCounts() }
+        .onChange(of: scenePhase) { _, _ in Task { await readCounts() } }
         .refreshable { await readCounts() }
     }
 
