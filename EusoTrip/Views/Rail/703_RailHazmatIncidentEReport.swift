@@ -231,7 +231,7 @@ private struct RailHazmatIncidentReportBody: View {
             .padding(.top, Space.s5)
         }
         .task { await reload() }
-        .eusoRefreshable { await reload() }
+        .refreshable { await reload() }
         .alert("Written report can't be filed from this device", isPresented: $showFileNotice) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -264,7 +264,7 @@ private struct RailHazmatIncidentReportBody: View {
 
     private var eyebrowRow: some View {
         HStack(spacing: 0) {
-            EusoTripEyebrow(verbatim: "RAIL ENGINEER · HAZMAT INCIDENT")
+            Text(verbatim: "RAIL ENGINEER · HAZMAT INCIDENT")
                 .font(.system(size: 11, weight: .bold)).tracking(1.0)
                 .foregroundStyle(LinearGradient.primary)
             Spacer(minLength: 8)
@@ -401,7 +401,7 @@ private struct RailHazmatIncidentReportBody: View {
             ZStack {
                 Circle().fill(color.opacity(0.14)).frame(width: 30, height: 30)
                 if done {
-                    EusoSymbol("checkmark", size: 13)
+                    Image(systemName: "checkmark")
                         .font(.system(size: 13, weight: .heavy)).foregroundStyle(color)
                 } else {
                     Text(step).font(.system(size: 13, weight: .heavy)).foregroundStyle(color)
@@ -467,7 +467,7 @@ private struct RailHazmatIncidentReportBody: View {
     private var emergencyLineCard: some View {
         Button(action: dial) {
             HStack(spacing: 12) {
-                EusoSymbol("phone.fill", size: 15)
+                Image(systemName: "phone.fill")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(Brand.danger)
                 VStack(alignment: .leading, spacing: 2) {
@@ -479,7 +479,7 @@ private struct RailHazmatIncidentReportBody: View {
                         .foregroundStyle(palette.textSecondary)
                 }
                 Spacer()
-                EusoSymbol("chevron.right", size: 12)
+                Image(systemName: "chevron.right")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(palette.textTertiary)
             }
