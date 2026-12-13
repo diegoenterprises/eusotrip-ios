@@ -1195,15 +1195,66 @@ private struct GateVisit: View {
         }
     }
 
+    private func verifiedNotice(_ candidate: GateCheckinReceipt, for original: GateCheckinReceipt,
+                                kind: GateEffectKind) -> GateEffectItem? {
+        guard kind != .laneBarrier, original.contractVersion == "ARRIVAL-PASS-GATE-v1",
+              candidate.contractVersion == original.contractVersion,
+              candidate.passId == original.passId, candidate.receiptId == original.receiptId,
+              candidate.requestKey == original.requestKey, candidate.where == original.where,
+              candidate.recordedAt == original.recordedAt, candidate.changedTogether == original.changedTogether,
+              candidate.custodyUnchanged, candidate.effects.filter({ $0.kind == kind }).count == 1 else { return nil }
+        if let bay = candidate.clearToUnload {
+            guard bay.passId == original.passId, bay.receiptId == original.receiptId, bay.custodyUnchanged else { return nil }
+        }
+        return candidate.effects.first { $0.kind == kind }
+    }
+
     @MainActor
     private func retry(_ r: GateCheckinReceipt, _ e: GateEffectItem) async {
-        guard current, !sending, receipt?.receiptId == r.receiptId else { return }
+        guard current, !sending, receipt == r, e.retryable, e.kind != .laneBarrier,
+              verifiedNotice(r, for: r, kind: e.kind) == e else { return }
         sending = true
+        actionError = nil
         defer { sending = false }
+        let api = EusoTripAPI.shared.arrivalPass
+        func active() -> Bool {
+            current && !Task.isCancelled && receipt == r && result?.pass.passId == r.passId
+        }
+        func lookup() async throws -> GateCheckinReceipt {
+            let status = try await api.outcome(passId: r.passId, requestKey: nil)
+            guard status.readOnly, status.contractVersion == r.contractVersion,
+                  status.passId == r.passId, status.outcome == "recorded",
+                  let saved = status.receipt else { throw EusoTripAPIError.empty }
+            return saved
+        }
+        func applySaved(_ saved: GateCheckinReceipt) throws {
+            guard let item = verifiedNotice(saved, for: r, kind: e.kind) else { throw EusoTripAPIError.empty }
+            receipt = saved
+            if let bay = saved.clearToUnload { clearRecord = bay }
+            if item.status != .recorded { actionError = item.detail }
+        }
         do {
-            receipt = try await EusoTripAPI.shared.arrivalPass.retryEffect(receiptId: r.receiptId, kind: e.kind, requestKey: UUID().uuidString.lowercased())
+            let prior = try await lookup()
+            guard active() else { return }
+            guard let item = verifiedNotice(prior, for: r, kind: e.kind) else { throw EusoTripAPIError.empty }
+            guard item.retryable, item.status == .failed else {
+                try applySaved(prior)
+                return
+            }
+            do {
+                let saved = try await api.retryEffect(receiptId: r.receiptId, kind: e.kind,
+                                                       requestKey: UUID().uuidString.lowercased())
+                guard active() else { return }
+                try applySaved(saved)
+            } catch {
+                guard active() else { return }
+                let recovered = try await lookup()
+                guard active() else { return }
+                try applySaved(recovered)
+            }
         } catch {
-            actionError = EusoTripAPIError.bidActionMessage(for: error, noun: "notice")
+            guard active() else { return }
+            actionError = "The notice status is unconfirmed. Check the gate receipt."
         }
     }
 
