@@ -150,7 +150,7 @@ struct DriverMeSettingsHubScreen: View {
 
 /// Bottom nav for any screen reached through the Me hub. Same four
 /// canonical driver tabs the rest of the app uses, with Me current.
-private func driverMeHubNav() -> BottomNav {
+func driverMeHubNav() -> BottomNav {
     BottomNav(
         leading: [
             NavSlot(label: "Home",   systemImage: "house.fill",        isCurrent: false),
@@ -1013,7 +1013,7 @@ struct DriverMeSurface: View {
     /// exactly one working back button.
     private static let driverScreensWithOwnBack: Set<String> = [
         "067hub", "067a", "067b", "067c", "067d", "067e", "067f", "067g",
-        "019", "064", "162",
+        "019", "063", "064", "066", "111", "162",
     ]
 
     var body: some View {
@@ -1125,3 +1125,193 @@ struct DriverMeSurface: View {
 #Preview("067e · Operations · Night")      { DriverMeOperationsHubScreen(theme: Theme.dark).environmentObject(EusoTripSession()).preferredColorScheme(.dark) }
 #Preview("067f · Haul · Night")            { DriverMeHaulHubScreen(theme: Theme.dark).environmentObject(EusoTripSession()).preferredColorScheme(.dark) }
 #Preview("067g · Settings · Night")        { DriverMeSettingsHubScreen(theme: Theme.dark).environmentObject(EusoTripSession()).preferredColorScheme(.dark) }
+
+// MARK: - W1HL08 held Driver destinations
+
+private struct EusoBackButtonFace: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        EusoBackChevron()
+            .stroke(Color.primary, style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+            .frame(width: 8, height: 15)
+            .offset(x: -1)
+            .frame(width: 44, height: 44)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(scheme == .dark ? Color(hex: 0x141729) : Color.white))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(LinearGradient.primary, lineWidth: 1.4))
+            .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.08), radius: 6, y: 2)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct EusoBackChevron: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: r.maxX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX, y: r.midY))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+        return p
+    }
+}
+
+
+enum DriverHaulAvailability: String {
+    case crates = "Crates"
+    case cosmetics = "Cosmetics"
+    case bonus = "Bonus tracker"
+
+    var icon: String {
+        switch self {
+        case .crates: return "shippingbox"
+        case .cosmetics: return "person.2"
+        case .bonus: return "gift"
+        }
+    }
+    var reason: String {
+        switch self {
+        case .crates: return "Crate contents are not available. Check Missions and Badges for your progress."
+        case .cosmetics: return "You cannot select or equip items yet. Check Badges and Leaderboard for your progress."
+        case .bonus: return "There is no bonus offer. Check EusoWallet for your pay."
+        }
+    }
+    var destinations: [String] {
+        switch self {
+        case .crates: return ["061", "062"]
+        case .cosmetics: return ["062", "064"]
+        case .bonus: return ["069", "061"]
+        }
+    }
+}
+
+extension DriverHaulHubBody {
+    @ViewBuilder
+    fileprivate func unavailable(_ item: DriverHaulAvailability) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Image(systemName: item.icon).font(.system(size: 12)).foregroundStyle(Brand.blue)
+                Text(item.rawValue.uppercased()).foregroundStyle(Brand.blue)
+                Spacer()
+                Text(item == .bonus ? "NO BONUS OFFER" : "UNAVAILABLE").foregroundStyle(palette.textSecondary)
+            }.font(EType.mono(.micro))
+            HStack(spacing: 12) {
+                Image(systemName: item.icon).font(.system(size: 18))
+                    .frame(width: 50, height: 50)
+                    .overlay(Circle().stroke(palette.textSecondary.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 4])))
+                Text(item == .bonus ? "No bonus is available in The Haul" : item.rawValue + " are unavailable")
+                    .font(EType.bodyStrong)
+            }.foregroundStyle(palette.textPrimary)
+            Text(item.reason).font(.callout).foregroundStyle(palette.textSecondary)
+        }
+        .padding(Space.s4).frame(maxWidth: .infinity, alignment: .leading).eusoCard()
+        if item == .bonus {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("THE HAUL").font(EType.mono(.micro)).foregroundStyle(Brand.blue)
+                Text("Standing XP").font(EType.bodyStrong)
+                Text("XP measures progress. You cannot spend it.").font(.callout).foregroundStyle(palette.textSecondary)
+                Divider()
+                Text("Haul Miles").font(EType.bodyStrong)
+                Text("The Haul tracks miles separately from XP. Miles have no cash value.").font(.callout).foregroundStyle(palette.textSecondary)
+            }
+            .foregroundStyle(palette.textPrimary)
+            .padding(Space.s4).frame(maxWidth: .infinity, alignment: .leading).eusoCard()
+        }
+        waysCard("WHAT COUNTS NOW", icon: "scope", rows: item.destinations.map { id in
+            switch id {
+            case "061": return ("scope", "Missions", missionCounts.map { "\($0.done) of \($0.total) counted this week" }, id)
+            case "062": return ("rosette", "Badges", "Verified achievements", id)
+            case "064": return ("chart.bar", "Leaderboard", "Choose whether to appear", id)
+            default: return ("creditcard", "EusoWallet", "Your pay", id)
+            }
+        })
+        Text("Standing XP tracks progress. Haul Miles are separate. Check EusoWallet for pay.")
+            .font(.footnote).foregroundStyle(palette.textSecondary)
+    }
+}
+
+struct DriverHaulHubBody: View {
+    let held: DriverHaulAvailability
+    @Environment(\.palette) private var palette
+    @EnvironmentObject private var session: EusoTripSession
+    private struct Counts: Decodable {
+        let missionsCounted: Int
+        let missionsTotal: Int
+    }
+    @State private var result: (owner: AuthUser, counts: Counts)?
+    private var missionCounts: (done: Int, total: Int)? {
+        guard let result, session.phase == .signedIn, result.owner == session.user else { return nil }
+        return (result.counts.missionsCounted, result.counts.missionsTotal)
+    }
+    private func readCounts() async {
+        guard held.destinations.contains("061"), session.phase == .signedIn,
+              let user = session.user, user.role.uppercased() == "DRIVER" else { return }
+        let counts: Counts? = try? await EusoTripAPI.shared.queryNoInput("gamification.getWeekRoad")
+        guard !Task.isCancelled, session.user == user else { return }
+        result = counts.map { (owner: user, counts: $0) }
+    }
+
+    private func open(_ id: String) {
+        NotificationCenter.default.post(name: .eusoDriverMeNavSwap, object: nil, userInfo: ["screenId": id])
+    }
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: Space.s4) {
+                HStack {
+                    Button { NotificationCenter.default.post(name: .eusoDriverMeNavBack, object: nil) } label: { EusoBackButtonFace() }
+                        .buttonStyle(.plain).accessibilityLabel("Back to The Haul")
+                    Spacer()
+                    Button { open("098") } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "light.beacon.max").font(.system(size: 12))
+                            Text("EMERGENCY").font(EType.mono(.micro)).tracking(1.0)
+                        }
+                        .foregroundStyle(Brand.danger)
+                        .padding(.horizontal, 14).frame(minHeight: 40)
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Brand.danger.opacity(0.6), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(held.rawValue).font(.system(size: 30, weight: .heavy)).foregroundStyle(palette.textPrimary)
+                    Text("Driver · Truck")
+                        .font(EType.mono(.caption)).foregroundStyle(palette.textSecondary)
+                }
+                unavailable(held)
+                Color.clear.frame(height: 96)
+            }
+            .padding(.horizontal, Space.s4).padding(.top, 8)
+        }
+        .task(id: session.user) { await readCounts() }
+        .refreshable { await readCounts() }
+    }
+
+    private func waysCard(_ label: String, icon: String, rows: [(String, String, String?, String)]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 12)).foregroundStyle(Brand.blue)
+                Text(label).font(EType.mono(.micro)).tracking(1.0).foregroundStyle(Brand.blue)
+            }
+            .padding(.bottom, 8)
+            ForEach(Array(rows.enumerated()), id: \.offset) { i, r in
+                Button { open(r.3) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: r.0).font(.system(size: 15)).foregroundStyle(Brand.blue).frame(width: 22)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(r.1).font(.system(size: 17, weight: .medium)).foregroundStyle(palette.textPrimary)
+                            if let v = r.2 { Text(v.uppercased()).font(EType.mono(.micro)).tracking(0.6).foregroundStyle(palette.textSecondary) }
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(palette.textSecondary)
+                    }
+                    .frame(minHeight: 52).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if i < rows.count - 1 { Rectangle().fill(palette.textSecondary.opacity(0.12)).frame(height: 1) }
+            }
+        }
+        .padding(Space.s4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .eusoCard()
+    }
+}
