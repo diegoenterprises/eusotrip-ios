@@ -2530,71 +2530,7 @@ struct MeHaulView: View {
 
 // Internal (was private) so TheHaulShell can host it.
 struct HaulLeaderboardTab: View {
-    @Environment(\.palette) var palette
-
-    // Canonical wiring: `gamification.getLeaderboard` (MCP-verified at
-    // frontend/server/routers/gamification.ts:294). Role-filtered by
-    // default — drivers see drivers, catalysts see catalysts, etc.
-    @StateObject private var leaderboardStore = LeaderboardStore()
-
-    var body: some View {
-        switch leaderboardStore.state {
-        case .loading:
-            ProgressView().frame(maxWidth: .infinity).task { await leaderboardStore.refresh() }
-        case .empty:
-            EusoEmptyState(
-                systemImage: "trophy",
-                title: "Season still warming up",
-                subtitle: "First rankings post after the weekend reset. Your loads this week feed the board.",
-                comingSoon: false
-            )
-            .task { await leaderboardStore.refresh() }
-        case .error:
-            EusoEmptyState(
-                systemImage: "trophy",
-                title: "Couldn't load leaderboard",
-                subtitle: "Pull to refresh, the Haul service will be back momentarily."
-            )
-            .task { await leaderboardStore.refresh() }
-        case .loaded(let rows):
-            // Recomposed onto the bespoke 068 HaulStandingRow primitive —
-            // medal discs for the top 3, the self-row washed in the brand
-            // diagonal, stacked in one eusoCard with faint dividers. Honest:
-            // this capped top-20 store has no true denominator, so NO
-            // rank-hero percentile/total is fabricated here (brick 064 owns
-            // the full rank hero via LeaderboardSnapshotStore's real
-            // myRank / totalParticipants).
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: Space.s2) {
-                    Text("STANDINGS")
-                        .font(EType.micro).tracking(1.3)
-                        .foregroundStyle(palette.textTertiary)
-                        .padding(.horizontal, Space.s2)
-                    VStack(spacing: 0) {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
-                            HaulStandingRow(m: .init(
-                                id: row.rank,
-                                rank: row.rank,
-                                name: row.displayName,
-                                lane: "",
-                                points: row.score.formatted(),
-                                isMe: row.isCurrentDriver
-                            ))
-                            if idx < rows.count - 1 {
-                                Rectangle().fill(palette.borderFaint)
-                                    .frame(height: 1).padding(.horizontal, 12)
-                            }
-                        }
-                    }
-                    .padding(.vertical, Space.s1)
-                    .eusoCard(radius: Radius.lg, intensity: .standard)
-                }
-                .padding(.horizontal, Space.s2)
-                .padding(.top, Space.s2)
-                .padding(.bottom, Space.s4)
-            }
-        }
-    }
+    var body: some View { TheHaulLeaderboard(embedded: true) }
 }
 
 // MARK: - Haul · Lobby tab (moderated driver chat)
