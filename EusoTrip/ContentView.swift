@@ -1784,7 +1784,7 @@ enum ScreenRegistry {
             // state so a failed assign on row B doesn't disturb row A's
             // idle CTA. Closes the Terminal role's two-screen-depth track,
             // bringing parity with Escort 600 → 601 (147th firing).
-            .init(id: "701", title: "Terminal · Gate Queue",          role: .terminal) { p in AnyView(TerminalGateQueueScreen(theme: p)) },
+            .init(id: "701", title: "Terminal · Gate Queue",          role: .terminal) { p in AnyView(TerminalAccessScanScreen(arrival: true, theme: p)) },
             // 702 Terminal · Yard Map — third real brick on the Terminal
             // Manager role track (154th eusotrip-killers firing). Drilled
             // into from 700_TerminalHome's "Yard" trailing nav slot —
