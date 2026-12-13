@@ -2946,7 +2946,34 @@ struct HaulMissionsTab: View {
     /// also embeds this tab stays unchanged.
     var onClaimReveal: (HaulClaimReveal) -> Void = { _ in }
 
-    @State private var response: GamificationAPI.MissionsResponse?
+    @EnvironmentObject private var session: EusoTripSession
+    private struct Roster: Decodable {
+        let active, available, completed: [GamificationAPI.Mission]
+        let countryCounted: Bool?
+        let countryKnown: Bool?
+    }
+    private struct Claim: Encodable {
+        let missionId: Int
+        let requestKey: String
+
+        init?(_ id: Int, completion: String?) {
+            guard id > 0, let completion, !completion.isEmpty, completion.utf8.count <= 64 else { return nil }
+            missionId = id
+            // Receipts are scoped to the account on the server.
+            requestKey = "ios-claim-\(id)-\(completion)"
+        }
+    }
+    private struct Receipt: Decodable {
+        let success: Bool
+        let action, requestKey, receiptId: String?
+        let requestedMissionId, xpRecorded: Int?
+        func matches(_ claim: Claim) -> Bool {
+            success && action == "claim" && requestKey == claim.requestKey
+                && requestedMissionId == claim.missionId && receiptId?.isEmpty == false
+        }
+    }
+    @State private var owner: AuthUser?
+    @State private var response: Roster?
     @State private var isLoading: Bool = false
     @State private var lastError: String?
     @State private var mutatingId: Int?
@@ -2992,41 +3019,64 @@ struct HaulMissionsTab: View {
                     title: "Couldn't load missions",
                     subtitle: err
                 )
-            } else if let r = response {
-                if !r.active.isEmpty {
-                    sectionHeader("Active")
-                    ForEach(r.active) { m in
-                        missionCard(m)
+                Button("Try again") { Task { await refresh() } }
+            } else if let r = response, owner == session.user {
+                if r.countryCounted != true {
+                    EusoEmptyState(systemImage: "flag.checkered", title: "Missions are unavailable",
+                        subtitle: r.countryKnown == true ? "Missions are not available in your country yet." : "Check the country in your profile.",
+                        comingSoon: false)
+                } else {
+                    if !r.active.isEmpty {
+                        sectionHeader("Active")
+                        ForEach(r.active) { m in
+                            missionCard(m)
+                        }
                     }
-                }
-                if !r.available.isEmpty {
-                    sectionHeader("Available")
-                    ForEach(r.available.prefix(4)) { m in
-                        missionCard(m)
+                    if !r.available.isEmpty {
+                        sectionHeader("Available")
+                        ForEach(r.available.prefix(4)) { m in
+                            missionCard(m)
+                        }
                     }
-                }
-                if r.active.isEmpty && r.available.isEmpty {
-                    EusoEmptyState(
-                        systemImage: "flag.checkered",
-                        title: "No missions right now",
-                        subtitle: "New missions post automatically as you run loads, AI generates them on top of the weekly drop.",
-                        comingSoon: false
-                    )
+                    if !r.completed.isEmpty {
+                        sectionHeader("Claimed")
+                        ForEach(r.completed) { m in
+                            missionCard(m)
+                        }
+                    }
+                    if r.active.isEmpty && r.available.isEmpty && r.completed.isEmpty {
+                        EusoEmptyState(
+                            systemImage: "flag.checkered",
+                            title: "No missions right now",
+                            subtitle: "Check again after your next load.",
+                            comingSoon: false
+                        )
+                    }
                 }
             }
         }
-        .task { await refresh() }
+        .task(id: session.user) {
+            response = nil
+            actionNote = nil
+            owner = session.user
+            await refresh()
+        }
     }
 
     private func refresh() async {
+        guard let user = session.user, user == owner else { return }
         isLoading = true
         lastError = nil
-        defer { isLoading = false }
+        defer { if owner == user { isLoading = false } }
         do {
-            response = try await EusoTripAPI.shared.gamification.getMissions()
+            let roster: Roster = try await EusoTripAPI.shared.query("gamification.getMissions",
+                input: GamificationAPI.GetMissionsInput(type: nil, category: nil))
+            guard !Task.isCancelled, session.user == user, owner == user else { return }
+            response = roster
         } catch {
-            lastError = (error as? LocalizedError)?.errorDescription
-                ?? "Can't reach missions service"
+            guard !Task.isCancelled, session.user == user, owner == user else { return }
+            response = nil
+            lastError = "Check your connection. Try again."
         }
     }
 
@@ -3193,6 +3243,11 @@ struct HaulMissionsTab: View {
     }
 
     private func claim(_ m: GamificationAPI.Mission) async {
+        guard let claim = Claim(m.id, completion: m.completedAt) else {
+            actionNote = "The completion time is missing. Refresh Missions."
+            await refresh()
+            return
+        }
         await runMutation(m, onSuccess: { mission, receipt in
             onClaimReveal(HaulClaimReveal(
                 id: mission.id,
@@ -3200,7 +3255,12 @@ struct HaulMissionsTab: View {
                 recordedXP: receipt.xpRecorded.flatMap { $0 > 0 ? $0 : nil }
             ))
         }) {
-            try await EusoTripAPI.shared.gamification.claimMissionReward(missionId: m.id)
+            let receipt: Receipt = try await EusoTripAPI.shared.mutation(
+                "gamification.claimMissionReward", input: claim)
+            guard receipt.matches(claim) else {
+                return .init(success: false, message: "Claim not confirmed. Check Missions before you retry.", xpRecorded: nil)
+            }
+            return .init(success: true, message: nil, xpRecorded: receipt.xpRecorded)
         }
     }
 
@@ -3224,7 +3284,7 @@ struct HaulMissionsTab: View {
         onSuccess: ((GamificationAPI.Mission, GamificationAPI.MissionActionResult) -> Void)? = nil,
         _ action: @escaping () async throws -> GamificationAPI.MissionActionResult
     ) async {
-        guard mutatingId == nil else { return }
+        guard mutatingId == nil, let user = session.user, owner == user, response?.countryCounted == true else { return }
         mutatingId = m.id
         actionNote = nil
         let result: GamificationAPI.MissionActionResult
@@ -3232,13 +3292,16 @@ struct HaulMissionsTab: View {
             result = try await action()
         } catch {
             mutatingId = nil
-            actionNote = (error as? LocalizedError)?.errorDescription
-                ?? "Couldn't reach the missions service. Try again."
+            guard owner == user, session.user == user else { return }
+            actionNote = "Change not confirmed. Check Missions before you retry."
+            await refresh()
             return
         }
         mutatingId = nil
+        guard owner == user, session.user == user else { return }
         if !result.success {
-            actionNote = result.message ?? "That action isn't available right now."
+            actionNote = result.message ?? "This action is unavailable."
+            await refresh()
             return
         }
         // Success hook (e.g. the claim Recognition reveal) fires AFTER
