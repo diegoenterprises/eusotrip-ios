@@ -8081,6 +8081,7 @@ struct GamificationAPI {
     struct MissionActionResult: Decodable {
         let success: Bool
         let message: String?
+        let xpRecorded: Int?
     }
 
     struct MissionIdInput: Encodable { let missionId: Int }
@@ -8214,6 +8215,11 @@ struct GamificationAPI {
         let memberSince: String?
         let currentMiles: Double?
         let totalMilesEarned: Double?
+        var levelProgress: (earned: Int, target: Int, fraction: Double)? {
+            guard let earned = currentXp, earned >= 0,
+                  let target = xpToNextLevel, target > 0 else { return nil }
+            return (earned, target, min(1, Double(earned) / Double(target)))
+        }
     }
 
     struct GetProfileInput: Encodable { let userId: String? }

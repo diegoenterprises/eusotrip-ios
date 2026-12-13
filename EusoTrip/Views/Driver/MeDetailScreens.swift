@@ -3048,7 +3048,7 @@ struct HaulMissionsTab: View {
         let isAvailable = status == "not_started"
         let isInProgress = status == "in_progress"
         // Recomposed onto the bespoke 067 HaulMissionRow primitive (icon
-        // chip + gradient HaulProgressBar + Miles reward). The functional
+        // chip + gradient HaulProgressBar + mission XP). The functional
         // Start/Claim/Cancel CTAs are preserved below the row.
         let xp = m.xpReward ?? 0
         let tint: Color = isClaimable ? Brand.success
@@ -3065,7 +3065,7 @@ struct HaulMissionsTab: View {
         }()
         let row = HaulMissionRowModel(
             id: m.id, title: m.name, sub: subline,
-            reward: xp > 0 ? "+\(xp) Miles" : "",
+            reward: xp > 0 ? "\(xp) XP" : "",
             progress: pct, progressLabel: rowLabel,
             tint: tint, ready: isClaimable || isClaimed
         )
@@ -3091,7 +3091,7 @@ struct HaulMissionsTab: View {
                     .background(RoundedRectangle(cornerRadius: Radius.md, style: .continuous).fill(LinearGradient.diagonal))
                 }
                 .buttonStyle(.plain)
-                .disabled(mutatingId == m.id)
+                .disabled(mutatingId != nil)
             } else if isAvailable {
                 Button {
                     Task { await start(m) }
@@ -3113,7 +3113,7 @@ struct HaulMissionsTab: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(mutatingId == m.id)
+                .disabled(mutatingId != nil)
             } else if isClaimed {
                 HStack(spacing: 4) {
                     Image(systemName: "checkmark.seal.fill")
@@ -3151,7 +3151,7 @@ struct HaulMissionsTab: View {
                         .overlay(Capsule().strokeBorder(palette.textTertiary.opacity(0.5), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
-                    .disabled(mutatingId == m.id)
+                    .disabled(mutatingId != nil)
                 }
             }
         }
@@ -3193,14 +3193,11 @@ struct HaulMissionsTab: View {
     }
 
     private func claim(_ m: GamificationAPI.Mission) async {
-        await runMutation(m, onSuccess: { mission in
-            // Honest reveal payload — the mission name + the exact Miles the
-            // server credits (Mission.xpReward, already in hand). No fabricated
-            // balance / badge / rolled cosmetic crate (none come back on claim).
+        await runMutation(m, onSuccess: { mission, receipt in
             onClaimReveal(HaulClaimReveal(
                 id: mission.id,
                 missionName: mission.name,
-                miles: mission.xpReward
+                recordedXP: receipt.xpRecorded.flatMap { $0 > 0 ? $0 : nil }
             ))
         }) {
             try await EusoTripAPI.shared.gamification.claimMissionReward(missionId: m.id)
@@ -3224,9 +3221,10 @@ struct HaulMissionsTab: View {
     /// as an honest banner instead of silently reverting to "Start mission".
     private func runMutation(
         _ m: GamificationAPI.Mission,
-        onSuccess: ((GamificationAPI.Mission) -> Void)? = nil,
+        onSuccess: ((GamificationAPI.Mission, GamificationAPI.MissionActionResult) -> Void)? = nil,
         _ action: @escaping () async throws -> GamificationAPI.MissionActionResult
     ) async {
+        guard mutatingId == nil else { return }
         mutatingId = m.id
         actionNote = nil
         let result: GamificationAPI.MissionActionResult
@@ -3246,7 +3244,7 @@ struct HaulMissionsTab: View {
         // Success hook (e.g. the claim Recognition reveal) fires AFTER
         // mutatingId is cleared and independently of refresh(), so the CTA
         // can never freeze and the reveal never blocks on the network.
-        onSuccess?(m)
+        onSuccess?(m, result)
         await refresh()
     }
 }
