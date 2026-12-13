@@ -1,635 +1,517 @@
 //
 //  161_DriverGatePass.swift
-//  EusoTrip — Driver · Gate Pass credential (brick 161).
+//  EusoTrip — Driver · Arrival pass (W1CI01 CI_p_valid, CI_regular_pass; M301, M304).
 //
-//  Verbatim reconstruction of "01 Driver/Dark-SVG/161 Driver Gate Pass.svg"
-//  (canvas 440×956, Theme.dark). Driver-vantage gate-pass credential — the
-//  GP-XXXXXX terminal pass minted when the pickup/delivery appointment is
-//  confirmed, carried by the driver and PRESENTED (scanned or read) at the dock
-//  gate. Fills the catalog gap for the real `gate_passes` credential: before
-//  this fire no role in any mode had a gate-pass surface.
-//
-//  DETAIL grammar (matches sibling pushed-detail screens 162/163):
-//    detail TopBar (back-chevron + one ✦ eyebrow + 22/700/-0.3 title + mono
-//    context sub + right two-line driver register + iridescent hairline) →
-//    gradient-rimmed PASS hero (status pills · GP code · facility · valid window ·
-//    stylized QR credential glyph) → APPOINTMENT section (confirmation row ·
-//    load row · driver row) → ESang watch band → CTA pair (Appointment ·
-//    Check in at gate).
-//
-//  ── tRPC wiring — REAL contract (the-oath §48, 2026-05-30) ──────────────────
-//  Anchors LINE-CONFIRMED this fire against server/routers/appointments.ts +
-//  drizzle/schema.ts:
-//    • appointments.getGatePass({ appointmentId })   PRIMARY  (read)
-//        → { passCode?, qrCodeData?, passStatus?, validFrom?, validUntil?,
-//            usedAt?, appointmentId?, confirmationNumber?, appointmentType?,
-//            appointmentStatus?, dockNumber?, terminalId?, facilityName?,
-//            scheduledDate?, scheduledTime?, loadNumber?, originState?,
-//            destState?, distanceMiles?, bolNumber?, driverId? }
-//        Built + staged THIS fire (appointments.getGatePass.patch.ts). It is the
-//        READ half of the credential: updateStatus (appointments.ts:194) MINTS
-//        the pass into `gate_passes` on confirm, but nothing re-reads it, and
-//        getById (:86) omits the credential entirely. Read-only · driver-isolated
-//        (mirrors checkIn's ownership gate, :243). Re-fetch re-queries (NO write).
-//    • appointments.checkIn({ appointmentId, … })  (EXISTS · appointments.ts:238)
-//        → real db.update(status='checked_in'); returns { success, queuePosition,
-//          estimatedWait }. Drives the "Check in at gate" primary CTA.
-//
-//  Backing table gate_passes (schema.ts:10533): passCode varchar(12) uniqueIndex ·
-//  qrCodeData · driverId/terminalId/appointmentId/loadId · validFrom/validUntil ·
-//  status enum active|used|expired|revoked · usedAt.
-//
-//  HONEST DEGRADE (0% mock doctrine): every field the resolver returns null for
-//  (no pass minted yet · empty dev DB · no linked load) renders an em-dash —
-//  never the SVG's representative sample values (GP-7Q4K2M / Meridian / CONF-004182
-//  / 53' DRY VAN). Those live ONLY in #Preview. No try?-collapse anywhere; the
-//  loader is a real do/catch surfacing `actionError`; the CTA is a real mutation
-//  surfacing `actionAck` / `actionError`.
-//
-//  RBAC: DRIVER (assigned driver only — server enforces appt.driverId == userId,
-//  or a company-scoped terminal operator). transportMode = truck (this brick;
-//  the same surface serves rail/vessel gate passes — terminology is mode-neutral).
-//  USA persona; the credential is country-agnostic.
-//  Nav: canonical Driver enum HOME · TRIPS · [orb] · LOADS · ME (TRIPS current,
-//  supplied by the Driver nav chrome — this detail screen renders content only,
-//  matching 002_RailShipmentDetail / 006_RailCrossBorderCustoms).
-//
-//  Author: Mike "Diego" Usoro / Eusorone Technologies, Inc
-//  Powered by ESANG AI™.
+//  One pass for one visit: the pass's state first, then the pass with its
+//  code and the short code, then the visit it is for. Apple Wallet shows the
+//  same pass. Checking in uses it once at the gate.
+//  Contract: ARRIVAL-PASS-GATE-v1 (`arrivalPass.getDriverPass`,
+//  `arrivalPass.markAppleWalletAdded`), patch h / PR #192.
 //
 
 import SwiftUI
 
-// MARK: - Data shape (decoded from the REAL getGatePass payload)
+enum ArrivalPassStatus: String, Codable, Sendable { case valid, held, used, blocked, revoked, expired }
 
-private struct GatePass161: Decodable {
-    // Credential (null until updateStatus mints one)
-    let passCode: String?
-    let qrCodeData: String?
-    let passStatus: String?        // active | used | expired | revoked
-    let validFrom: String?         // ISO-8601
-    let validUntil: String?        // ISO-8601
-    let usedAt: String?
-    // Appointment context
-    let appointmentId: String?
-    let confirmationNumber: String?
-    let appointmentType: String?   // "pickup" | "delivery"
-    let appointmentStatus: String? // scheduled | confirmed | checked_in | …
-    let dockNumber: String?
-    let terminalId: String?
-    let facilityName: String?      // may be null (host enrichment)
-    let scheduledDate: String?     // "YYYY-MM-DD"
-    let scheduledTime: String?     // "HH:MM"
-    // Load summary (all honest-null when no linked load / empty dev DB)
-    let loadNumber: String?
-    let originState: String?
-    let destState: String?
-    let distanceMiles: String?
-    let bolNumber: String?
-    let driverId: String?
+enum GateDeclineReasonCode: String, Codable, Sendable, CaseIterable {
+    case outsideAppointmentWindow = "outside_appointment_window"
+    case equipmentMismatch = "equipment_mismatch"
+    case driverMismatch = "driver_mismatch"
+    case missingRequiredDocument = "missing_required_document"
+    case safetyCondition = "safety_condition"
+
+    var label: String {
+        switch self {
+        case .outsideAppointmentWindow: return "Outside the appointment window"
+        case .equipmentMismatch: return "Equipment doesn't match the pass"
+        case .driverMismatch: return "Driver doesn't match the pass"
+        case .missingRequiredDocument: return "A required document is missing"
+        case .safetyCondition: return "Safety condition"
+        }
+    }
 }
 
-// MARK: - Screen
+enum GatePassEffect: String, Codable, Sendable { case staysValid = "stays_valid", blocked, revoked }
 
-struct DriverGatePass_161: View {
-    @Environment(\.palette) private var palette
-    @Environment(\.dismiss) private var dismiss
+struct AppleWalletPassState: Codable, Sendable, Equatable {
+    let available: Bool
+    let addedAt: String?
+    let passUrl: String?
+}
 
-    /// The appointment whose active gate pass this screen presents.
-    let appointmentId: Int
+struct GateDeclineRecord: Codable, Sendable, Equatable, Identifiable {
+    var id: String { declineId }
+    let declineId: String
+    let passId: String
+    let reasonCode: GateDeclineReasonCode
+    let reasonLabel: String
+    let passEffect: GatePassEffect
+    let passEffectCopy: String
+    let whatYouSaw: String?
+    let declinedByName: String
+    let declinedByRole: String
+    let laneLabel: String
+    let declinedAt: String
+    let seenAtGate: Bool
+    let isCheckin: Bool
+    let custodyUnchanged: Bool
+    let idempotentReplay: Bool
+}
 
-    // Real loading + action state (honest wiring; no try?-collapse).
-    @State private var pass: GatePass161? = nil
-    @State private var loading = true
-    @State private var actionError: String? = nil
-    @State private var actionAck: String? = nil
-    @State private var checkingIn = false
-    /// Set only by the DEBUG preview init so `.task` doesn't overwrite seeded
-    /// sample data with a network call. Always false in production.
-    @State private var seeded = false
+struct ArrivalPassRecord: Codable, Sendable, Equatable, Identifiable {
+    var id: String { passId }
+    let contractVersion: String
+    let passId: String
+    let passNumber: Int
+    let passCode: String
+    let qrPayload: String
+    let status: ArrivalPassStatus
+    let statusBanner: String
+    let validFrom: String
+    let validUntil: String
+    let facilityId: Int?
+    let facilityName: String
+    let visitType: String
+    let stopIndex: Int
+    let stopTotal: Int
+    let loadId: Int
+    let loadNumber: String
+    let appointmentId: Int?
+    let appointmentCode: String?
+    let appointmentWindowStart: String?
+    let appointmentWindowEnd: String?
+    let driverId: Int?
+    let driverName: String
+    let carrierName: String
+    let tractorNumber: String?
+    let trailerNumber: String?
+    let issuedAt: String
+    let issuedByName: String
+    let issuedByFacility: String
+    let appleWallet: AppleWalletPassState
+    let decline: GateDeclineRecord?
+    let heldSummary: String?
+    let replaceRevokeDisabled: Bool
+}
 
-    init(appointmentId: Int) {
-        self.appointmentId = appointmentId
+
+enum ArrivalPassFormat {
+    static func date(_ iso: String?) -> Date? {
+        guard let iso else { return nil }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: iso) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: iso)
     }
-    #if DEBUG
-    fileprivate init(appointmentId: Int, previewPass: GatePass161) {
-        self.appointmentId = appointmentId
-        _pass = State(initialValue: previewPass)
-        _loading = State(initialValue: false)
-        _seeded = State(initialValue: true)
+    static func clock(_ iso: String?) -> String {
+        guard let d = date(iso) else { return "—" }
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f.string(from: d)
     }
-    #endif
-
-    // MARK: Derived display (all from the payload; sample values never hardcoded)
-
-    private func dash(_ s: String?) -> String {
-        guard let s, !s.trimmingCharacters(in: .whitespaces).isEmpty else { return "-" }
-        return s
+    static func day(_ iso: String?) -> String {
+        guard let d = date(iso) else { return "—" }
+        let f = DateFormatter(); f.dateFormat = "MMM d"; return f.string(from: d)
     }
+}
 
-    private var statusWord: String {
-        switch (pass?.passStatus ?? "").lowercased() {
-        case "active":  return "ACTIVE"
-        case "used":    return "USED"
-        case "expired": return "EXPIRED"
-        case "revoked": return "REVOKED"
-        case "":        return loading ? "…" : "NOT ISSUED"
-        default:        return (pass?.passStatus ?? "-").uppercased()
+struct ArrivalTrip: Decodable, Equatable {
+    let id: String
+    let status: String
+    let assignmentVersion: String
+
+    var stop: Int? {
+        switch status {
+        case "assigned", "confirmed", "accepted", "en_route_pickup", "at_pickup", "pickup_checkin",
+             "locked", "backing_in", "brakes_set", "connecting", "loading_locked", "loading", "loading_exception":
+            return 1
+        case "loaded", "load_locked_filled", "in_transit", "transit_hold", "transit_exception",
+             "at_delivery", "delivery_checkin", "discharging", "unloading", "unloading_exception":
+            return 2
+        default: return nil
         }
     }
-    private var statusColor: Color {
-        switch statusWord {
-        case "ACTIVE":            return Brand.success
-        case "REVOKED", "EXPIRED": return Brand.danger
-        case "USED":              return palette.textSecondary
-        case "…":                 return palette.textTertiary
-        default:                  return palette.textTertiary
-        }
-    }
-    private var isActive: Bool { (pass?.passStatus ?? "").lowercased() == "active" }
-    private var isCheckedIn: Bool { (pass?.appointmentStatus ?? "").lowercased() == "checked_in" }
 
-    /// Appointment kind word ("PICKUP · LIVE LOAD" style chip — kind only; we
-    /// don't invent a load-type the payload doesn't carry).
-    private var kindChip: String {
-        switch (pass?.appointmentType ?? "").lowercased() {
-        case "pickup":   return "PICKUP"
-        case "delivery": return "DELIVERY"
-        case "":         return "APPOINTMENT"
-        default:         return (pass?.appointmentType ?? "").uppercased()
-        }
+    func matches(_ pass: ArrivalPassRecord, driver: Int) -> Bool {
+        let code = pass.passCode.replacingOccurrences(of: " ", with: "")
+        return driver > 0 && pass.driverId == driver && String(pass.loadId) == id &&
+            pass.contractVersion == "ARRIVAL-PASS-GATE-v1" && pass.stopIndex == stop &&
+            pass.stopTotal == 2 && pass.visitType == (stop == 1 ? "pickup" : "delivery") &&
+            (pass.facilityId ?? 0) > 0 && !pass.passId.isEmpty &&
+            code.count == 6 && code.allSatisfy { "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains($0) } &&
+            pass.qrPayload == "eusotrip:pass:v1:\(pass.passId):\(code)"
     }
 
-    /// "HH:MM" extracted from an ISO string (or nil).
-    private func clock(_ iso: String?) -> String? {
-        guard let iso, iso.count >= 16 else { return nil }
-        // ISO "2026-05-23T13:00:00…" → index 11..<16
-        let s = Array(iso)
-        guard s.count >= 16 else { return nil }
-        return String(s[11..<16])
-    }
-    private var validWindow: String {
-        guard let f = clock(pass?.validFrom), let u = clock(pass?.validUntil) else { return "-" }
-        return "\(f) – \(u)"
-    }
-    /// "YYYY-MM-DD" → "MMM DD" (uppercased) plus the relative "OPENS IN N MIN"
-    /// computed honestly from validFrom vs now (no baked "42 min").
-    private var validDayLine: String {
-        let day = relativeDay(pass?.validFrom ?? pass?.scheduledDate)
-        let rel = opensRelative()
-        if day == "-" && rel == nil { return "-" }
-        return [day, rel].compactMap { $0 }.joined(separator: " · ")
-    }
-    private func relativeDay(_ iso: String?) -> String {
-        guard let iso, iso.count >= 10 else { return "-" }
-        let mm = String(Array(iso)[5..<7]); let dd = String(Array(iso)[8..<10])
-        let months = ["01":"JAN","02":"FEB","03":"MAR","04":"APR","05":"MAY","06":"JUN",
-                      "07":"JUL","08":"AUG","09":"SEP","10":"OCT","11":"NOV","12":"DEC"]
-        guard let mon = months[mm] else { return "-" }
-        return "\(mon) \(dd)"
-    }
-    /// Minutes until the pass window opens, computed from validFrom.
-    private func opensRelative() -> String? {
-        guard let iso = pass?.validFrom,
-              let from = ISO8601DateFormatter().date(from: normalizedISO(iso)) else { return nil }
-        let delta = from.timeIntervalSinceNow
-        if delta > 60 {
-            let mins = Int(delta / 60)
-            if mins >= 120 { return "OPENS IN \(mins / 60) H" }
-            return "OPENS IN \(mins) MIN"
-        }
-        if let u = pass?.validUntil,
-           let until = ISO8601DateFormatter().date(from: normalizedISO(u)),
-           until.timeIntervalSinceNow > 0 {
-            return "OPEN NOW"
-        }
-        return nil
-    }
-    private func normalizedISO(_ s: String) -> String {
-        // getGatePass returns "…T13:00:00.000Z" (toISOString, fractional secs).
-        // A default ISO8601DateFormatter rejects the ".000" fraction, so strip
-        // any fractional component (keeping a trailing zone marker), then ensure
-        // a Z suffix when the server omits the zone.
-        var out = s
-        if let dot = out.firstIndex(of: ".") {
-            let tail = out[out.index(after: dot)...]
-            if let zIdx = tail.firstIndex(where: { $0 == "Z" || $0 == "+" }) {
-                out = String(out[..<dot]) + String(tail[zIdx...])
-            } else {
-                out = String(out[..<dot])
+    func stillCurrent(_ trip: ArrivalTrip?) -> Bool {
+        guard let trip, let stop else { return false }
+        return trip.id == id && trip.stop == stop && trip.assignmentVersion == assignmentVersion
+            && assignmentVersion.count == 64 && assignmentVersion.utf8.allSatisfy {
+                (48...57).contains($0) || (97...102).contains($0)
             }
-        }
-        if out.hasSuffix("Z") || out.contains("+") { return out }
-        return out + "Z"
     }
+}
 
-    private var routeLine: String {
-        let o = pass?.originState, d = pass?.destState
-        if let o, let d, !o.isEmpty, !d.isEmpty { return "\(o) → \(d)" }
-        return "-"
-    }
-    private var loadMetaLine: String {
-        var parts: [String] = []
-        if let mi = pass?.distanceMiles, let v = Double(mi) {
-            parts.append("\(Int(v)) MI")
-        }
-        if let ln = pass?.loadNumber, !ln.isEmpty { parts.append(ln) }
-        return parts.isEmpty ? "-" : parts.joined(separator: " · ")
-    }
-    private var facilityLine: String { dash(pass?.facilityName) }
-    private var dockLine: String {
-        let dock = pass?.dockNumber.flatMap { $0.isEmpty ? nil : "DOCK \($0)" }
-        // We only have terminalId, not a city — show dock + terminal ref honestly.
-        let term = pass?.terminalId.flatMap { $0.isEmpty ? nil : "TERMINAL \($0)" }
-        let line = [dock, term].compactMap { $0 }.joined(separator: " · ")
-        return line.isEmpty ? "-" : line
-    }
+private struct ArrivalContext: Equatable {
+    let account: String?
+    let company: String?
+    let role: String?
+    let load: Int?
+    let active: Bool
+}
 
-    // MARK: Body
+private struct ArrivalSnapshot {
+    let context: ArrivalContext
+    let record: ArrivalPassRecord
+    let start: Date
+    let end: Date
+    let checked: Date
+
+    func usable(at now: Date) -> Bool {
+        record.status == .valid && start <= now && now < end &&
+            checked <= now && now.timeIntervalSince(checked) < 60
+    }
+}
+
+struct DriverArrivalPassView: View {
+    @Environment(\.palette) private var palette
+    @Environment(\.openURL) private var openURL
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @EnvironmentObject private var session: EusoTripSession
+    @Environment(\.scenePhase) private var phase
+    var loadId: Int? = nil
+    @State private var snapshot: ArrivalSnapshot?
+    @State private var generation = UUID()
+    @State private var now = Date()
+    private var context: ArrivalContext {
+        ArrivalContext(account: session.user?.id, company: session.user?.companyId,
+                       role: session.user?.role, load: loadId, active: phase == .active)
+    }
+    private var pass: ArrivalPassRecord? { snapshot?.context == context ? snapshot?.record : nil }
+    private var usable: Bool { pass != nil && snapshot?.usable(at: now) == true }
+    @State private var loadFailed = false
+    @State private var loading = true
+
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 0) {
-                topBar
-                IridescentHairline()
-                    .padding(.top, Space.s4)
-
-                VStack(alignment: .leading, spacing: Space.s5) {
-                    if let err = actionError { banner(err, tint: Brand.danger, icon: "exclamationmark.triangle.fill") }
-                    if let ack = actionAck { banner(ack, tint: Brand.success, icon: "checkmark.seal.fill") }
-
-                    passHero
-                    appointmentSection
-                    esangBand
-                    ctaPair
-                }
-                .padding(.horizontal, Space.s5)
-                .padding(.top, Space.s5)
-                .padding(.bottom, Space.s8)
-            }
-        }
-        .background(palette.bgPrimary.ignoresSafeArea())
-        .task { if !seeded { await load() } }
-    }
-
-    // MARK: TopBar (DETAIL grammar)
-
-    private var topBar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("✦ DRIVER · GATE PASS")
-                    .font(.system(size: 9, weight: .heavy)).tracking(1.0)
-                    .foregroundStyle(LinearGradient.primary)
-                Spacer()
-                Text(statusWord + (isActive ? " · VALID 4H" : ""))
-                    .font(.system(size: 9, weight: .heavy)).tracking(1.0)
-                    .foregroundStyle(statusColor)
-            }
-            HStack(alignment: .firstTextBaseline, spacing: Space.s3) {
-                Button(action: { dismiss() }) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                }
-                .buttonStyle(.plain)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Gate pass")
-                        .font(.system(size: 22, weight: .bold)).kerning(-0.3)
-                        .foregroundStyle(palette.textPrimary)
-                    Text(kindChip == "APPOINTMENT" ? "present at the dock gate"
-                                                    : "\(kindChip.lowercased()) · \(opensRelative()?.lowercased() ?? "present at gate")")
-                        .font(EType.mono(.caption))
-                        .foregroundStyle(palette.textSecondary)
-                }
-                Spacer(minLength: Space.s2)
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(dash(pass?.driverId.map { "DRIVER \($0)" }))
-                        .font(.system(size: 9, weight: .heavy)).tracking(0.6)
-                        .foregroundStyle(palette.textTertiary)
-                    Text(dash(pass?.confirmationNumber))
-                        .font(EType.mono(.caption))
-                        .foregroundStyle(palette.textSecondary)
-                }
-            }
-            .padding(.top, Space.s4)
-        }
-        .padding(.top, Space.s5)
-        .padding(.horizontal, Space.s5)
-    }
-
-    // MARK: Pass hero (gradient-rimmed credential card)
-
-    private var passHero: some View {
-        VStack(alignment: .leading, spacing: Space.s4) {
-            // Status pills
-            HStack(spacing: Space.s2) {
-                pill(statusWord, fg: statusColor, bg: statusColor.opacity(0.16))
-                pill(kindChip, fg: palette.textSecondary, bg: Color.white.opacity(0.06))
-                Spacer()
-            }
-
-            // Code + QR row
-            HStack(alignment: .top, spacing: Space.s4) {
-                VStack(alignment: .leading, spacing: Space.s5) {
-                    VStack(alignment: .leading, spacing: Space.s2) {
-                        eyebrow("GATE PASS CODE")
-                        Text(dash(pass?.passCode))
-                            .font(.system(size: 34, weight: .bold, design: .monospaced)).kerning(0.5)
-                            .foregroundStyle(palette.textPrimary)
-                            .lineLimit(1).minimumScaleFactor(0.6)
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(facilityLine)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-                        Text(dockLine)
-                            .font(.system(size: 10, weight: .bold)).tracking(0.4)
-                            .foregroundStyle(palette.textTertiary)
-                    }
-                    Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-                    VStack(alignment: .leading, spacing: 6) {
-                        eyebrow("VALID WINDOW")
-                        Text(validWindow)
-                            .font(.system(size: 14, weight: .bold)).monospacedDigit()
-                            .foregroundStyle(palette.textPrimary)
-                        Text(validDayLine)
-                            .font(.system(size: 10, weight: .bold)).tracking(0.4)
+        Group {
+            if sizeClass == .regular {
+                // CI_regular_pass: the pass on the leading leaf; its state,
+                // Apple Wallet and what checking in does on the trailing leaf.
+                HStack(alignment: .top, spacing: 44) {
+                    VStack(alignment: .leading, spacing: Space.s4) { header; passCard }
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    VStack(alignment: .leading, spacing: Space.s4) {
+                        Text("THE PASS AND THE VISIT").font(EType.mono(.micro)).tracking(1.0)
                             .foregroundStyle(palette.textSecondary)
+                        stateBox; walletCard; whatCheckingInDoes
                     }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                Spacer(minLength: Space.s2)
-                qrCredential
+
+            } else {
+                VStack(alignment: .leading, spacing: Space.s4) {
+                    header; stateBox; passCard; walletCard; whatCheckingInDoes
+                }
             }
         }
-        .padding(Space.s5)
-        .eusoCard(radius: Radius.xl, intensity: .standard)
+        .padding(.horizontal, Space.s4)
+        .padding(.top, Space.s4)
+        .task(id: context) {
+            await load()
+            while !Task.isCancelled && phase == .active {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                now = Date()
+                if let snapshot, !loading, now.timeIntervalSince(snapshot.checked) >= 55 {
+                    await load()
+                }
+            }
+        }
+        .onDisappear { generation = UUID(); snapshot = nil }
+        .refreshable { await load() }
     }
 
-    /// Stylized credential glyph — flat ink on a matte-white tile, NOT a real
-    /// scannable code (the qrCodeData payload is the source of truth at the
-    /// gate). Matches the SVG's 104×104 white block + "SCAN OR READ" caption.
-    private var qrCredential: some View {
-        VStack(spacing: 6) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(hex: 0xF5F5F7))
-                Image(systemName: "qrcode")
-                    .resizable().scaledToFit()
-                    .frame(width: 84, height: 84)
-                    .foregroundStyle(Color.black)
-                    .opacity(pass?.qrCodeData == nil ? 0.18 : 1)
+    @MainActor
+    private func load() async {
+        let request = UUID()
+        generation = request
+        let scope = context
+        snapshot = nil
+        loading = true
+        loadFailed = false
+        defer { if generation == request { loading = false } }
+        guard scope.active, scope.role?.uppercased() == "DRIVER",
+              let driver = Int(scope.account ?? ""), driver > 0 else { return }
+        let api = EusoTripAPI.shared
+        do {
+            let current: ArrivalTrip? = try await api.queryNoInput("drivers.getCurrentLoad")
+            guard let trip = current, let id = Int(trip.id), id > 0, let stop = trip.stop,
+                  scope.load == nil || scope.load == id else { return }
+            guard generation == request, context == scope, !Task.isCancelled else { return }
+            guard trip.stillCurrent(trip) else { loadFailed = true; return }
+            struct Visit: Encodable { let loadId: Int; let stopIndex: Int }
+            let record: ArrivalPassRecord = try await api.query("arrivalPass.getDriverPass",
+                input: Visit(loadId: id, stopIndex: stop))
+            guard generation == request, context == scope, !Task.isCancelled else { return }
+            let latest: ArrivalTrip? = try await api.queryNoInput("drivers.getCurrentLoad")
+            guard generation == request, context == scope, !Task.isCancelled else { return }
+            guard trip.stillCurrent(latest), trip.matches(record, driver: driver),
+                  let start = ArrivalPassFormat.date(record.validFrom),
+                  let end = ArrivalPassFormat.date(record.validUntil), start < end else {
+                loadFailed = true
+                return
             }
-            .frame(width: 104, height: 104)
-            Text("SCAN OR READ")
-                .font(.system(size: 8, weight: .heavy)).tracking(0.6)
-                .foregroundStyle(palette.textTertiary)
+            now = Date()
+            snapshot = ArrivalSnapshot(context: scope, record: record, start: start, end: end, checked: Date())
+        } catch {
+            guard generation == request, context == scope, !Task.isCancelled else { return }
+            loadFailed = true
         }
     }
 
-    // MARK: Appointment section
+    // MARK: header
 
-    private var appointmentSection: some View {
-        VStack(alignment: .leading, spacing: Space.s3) {
-            eyebrow("APPOINTMENT")
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Arrival pass").font(.system(size: 30, weight: .heavy)).foregroundStyle(palette.textPrimary)
+            if let p = pass {
+                Text("\(p.loadNumber) · \(p.facilityName) · \(p.visitType), stop \(p.stopIndex) of \(p.stopTotal)")
+                    .font(EType.mono(.caption)).foregroundStyle(palette.textSecondary)
+            }
+        }
+    }
 
-            // Confirmation row
-            infoRow(
-                icon: "calendar",
-                iconTint: Brand.blue.opacity(0.20),
-                title: "Confirmation · \(dash(pass?.confirmationNumber))",
-                sub: confirmationSub,
-                trailing: (pass?.appointmentStatus ?? "scheduled").uppercased(),
-                trailingColor: Color(hex: 0x5AA2FF),
-                trailingMono: false)
+    // MARK: the pass's state, first
 
-            // Load row
-            infoRow(
-                icon: "shippingbox.fill",
-                iconTint: Color.white.opacity(0.06),
-                title: routeLine,
-                sub: loadMetaLine,
-                trailing: dash(pass?.bolNumber.map { "BOL \($0)" }),
-                trailingColor: palette.textSecondary,
-                trailingMono: true)
-
-            // Driver row (avatar)
-            HStack(spacing: Space.s3) {
-                ZStack {
-                    Circle().fill(LinearGradient.primary).frame(width: 32, height: 32)
-                    Text("DR")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.white)
+    @ViewBuilder
+    private var stateBox: some View {
+        if let p = pass {
+            let tone: Color = {
+                switch p.status {
+                case .valid: return usable ? Brand.success : Brand.warning
+                case .held: return Brand.warning
+                case .used: return Brand.blue
+                case .blocked, .revoked, .expired: return Brand.danger
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(dash(pass?.driverId.map { "Driver #\($0)" }))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                    Text(dash(pass?.terminalId.map { "TERMINAL \($0)" }))
-                        .font(.system(size: 10, weight: .bold)).tracking(0.4)
-                        .foregroundStyle(palette.textTertiary)
+            }()
+            let tag: String = {
+                switch p.status {
+                case .valid:
+                    if !usable { return now < (snapshot?.start ?? now) ? "NOT YET VALID" : "PASS UNAVAILABLE" }
+                    return "VALID UNTIL \(ArrivalPassFormat.clock(p.validUntil))"
+                case .held: return "HELD"
+                case .used: return "USED"
+                case .blocked: return "BLOCKED"
+                case .revoked: return "REVOKED"
+                case .expired: return "EXPIRED"
                 }
-                Spacer()
+            }()
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    EusoSymbol(usable ? "checkmark.circle" : "exclamationmark.triangle", size: 13)
+                        .foregroundStyle(tone)
+                    Text(tag).font(EType.mono(.micro)).tracking(1.0).foregroundStyle(tone)
+                }
+                Text(usable ? "Show this pass at the gate." : (p.status == .valid ? "Check the time on the pass. Refresh the pass at the gate." : p.statusBanner))
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(palette.textPrimary)
+                if let decline = p.decline {
+                    Text("\(decline.reasonLabel). \(decline.passEffectCopy)")
+                        .font(.system(size: 14)).foregroundStyle(palette.textSecondary)
+                }
+                if let held = p.heldSummary {
+                    Text(held).font(.system(size: 14)).foregroundStyle(palette.textSecondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Space.s4)
+            .eusoCard()
+        } else if loadFailed {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    EusoSymbol("exclamationmark.circle", size: 14).foregroundStyle(Brand.danger)
+                    Text("Cannot load the arrival pass.").font(.system(size: 17, weight: .bold)).foregroundStyle(palette.textPrimary)
+                }
+                Button { Task { await load() } } label: {
+                    Text("Try again").font(.system(size: 16, weight: .semibold)).foregroundStyle(Color.primary)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .modifier(EusoOutlinedCTA(cornerRadius: 12))
+                }.buttonStyle(.plain)
             }
             .padding(Space.s4)
-            .frame(minHeight: 56)
-            .eusoRow()
+            .eusoCard()
+        } else if !loading {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("No pass yet").font(.system(size: 17, weight: .bold)).foregroundStyle(palette.textPrimary)
+                Text("Check your current trip for the next stop.")
+                    .font(.system(size: 14)).foregroundStyle(palette.textSecondary)
+            }
+            .padding(Space.s4)
+            .eusoCard()
         }
     }
 
-    private var confirmationSub: String {
-        var parts: [String] = []
-        if kindChip != "APPOINTMENT" { parts.append(kindChip) }
-        let day = relativeDay(pass?.scheduledDate)
-        if day != "-" { parts.append(day) }
-        if let t = pass?.scheduledTime, !t.isEmpty { parts.append(t) }
-        if let dk = pass?.dockNumber, !dk.isEmpty { parts.append("DOCK \(dk)") }
-        return parts.isEmpty ? "-" : parts.joined(separator: " · ")
+    // MARK: the pass
+
+    @ViewBuilder
+    private var passCard: some View {
+        if let p = pass {
+            VStack(alignment: .leading, spacing: Space.s3) {
+                HStack {
+                    Text("ARRIVAL PASS").font(EType.mono(.micro)).tracking(1.0).foregroundStyle(Brand.blue)
+                    Spacer()
+                    Text(p.status == .valid && !usable ? "UNAVAILABLE" : p.status.rawValue.uppercased()).font(EType.mono(.micro)).tracking(1.0)
+                        .foregroundStyle(usable ? Brand.success : Brand.warning)
+                }
+                HStack {
+                    Text("EusoTrip").font(.system(size: 15, weight: .bold)).foregroundStyle(palette.textPrimary)
+                    Spacer()
+                    Text("PASS \(p.passNumber)").font(EType.mono(.micro)).foregroundStyle(palette.textSecondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(p.facilityName) · \(p.visitType)").font(.system(size: 19, weight: .heavy)).foregroundStyle(palette.textPrimary)
+                    Text("Stop \(p.stopIndex) of \(p.stopTotal) · \(ArrivalPassFormat.day(p.validFrom)) · \(p.loadNumber)")
+                        .font(.system(size: 13)).foregroundStyle(palette.textSecondary)
+                }
+                VStack(spacing: 6) {
+                    if usable {
+                        QRImageView(payload: p.qrPayload, size: 180, withBrandGlyph: false)
+                            .padding(10)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .accessibilityLabel("Pass code \(p.passCode)")
+                        Text(p.passCode).font(.system(size: 22, weight: .semibold, design: .monospaced)).foregroundStyle(palette.textPrimary)
+                        Text("PASS CODE").font(EType.mono(.micro)).foregroundStyle(palette.textSecondary)
+                    }
+                    Text("Valid \(ArrivalPassFormat.day(p.validFrom)), \(ArrivalPassFormat.clock(p.validFrom)) to \(ArrivalPassFormat.clock(p.validUntil))")
+                        .font(.system(size: 15, weight: .semibold)).foregroundStyle(palette.textPrimary)
+                }
+                .frame(maxWidth: .infinity)
+                if let code = p.appointmentCode {
+                    passRow("APPOINTMENT", "\(code) · \(ArrivalPassFormat.clock(p.appointmentWindowStart)) to \(ArrivalPassFormat.clock(p.appointmentWindowEnd))")
+                }
+                passRow("DRIVER", "\(p.driverName) · \(p.carrierName)")
+                passRow("EQUIPMENT", [p.tractorNumber.map { "Tractor \($0)" }, p.trailerNumber.map { "Trailer \($0)" }]
+                    .compactMap { $0 }.joined(separator: " · ").ifEmpty("Not on the assignment"))
+                passRow("ISSUED", "\(ArrivalPassFormat.day(p.issuedAt)), \(ArrivalPassFormat.clock(p.issuedAt)) by \(p.issuedByFacility)")
+            }
+            .padding(Space.s4)
+            .eusoCard(intensity: .feature)
+        }
     }
 
-    // MARK: ESang watch band
-
-    private var esangBand: some View {
-        HStack(alignment: .top, spacing: Space.s3) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(LinearGradient.primary)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(esangPrimaryLine)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(palette.textPrimary)
-                Text("ESANG armed the watch; check in to take a dock-queue position.")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(palette.textSecondary)
-            }
+    private func passRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label).font(EType.mono(.micro)).tracking(1.0).foregroundStyle(palette.textSecondary)
+                .frame(width: 96, alignment: .leading)
+            Text(value).font(.system(size: 14, weight: .medium)).foregroundStyle(palette.textPrimary)
             Spacer(minLength: 0)
         }
-        .padding(Space.s4)
+        .padding(.vertical, 6)
+        .overlay(alignment: .top) { Rectangle().fill(palette.textSecondary.opacity(0.15)).frame(height: 1) }
+    }
+
+    // MARK: Apple Wallet
+
+    @ViewBuilder
+    private var walletCard: some View {
+        // Opening a URL cannot confirm that Wallet saved a pass.
+        if usable, let p = pass, p.appleWallet.available, let raw = p.appleWallet.passUrl,
+           let url = URL(string: raw), url.scheme == "https", let host = url.host,
+           host == "eusotrip.com" || host.hasSuffix(".eusotrip.com") {
+            Button {
+                guard snapshot?.usable(at: Date()) == true else { return }
+                openURL(url)
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("APPLE WALLET").font(EType.mono(.micro)).tracking(1.0).foregroundStyle(Brand.blue)
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(p.appleWallet.addedAt == nil ? "Add to Apple Wallet" : "Open in Apple Wallet")
+                                .font(.system(size: 16, weight: .semibold)).foregroundStyle(palette.textPrimary)
+                            Text(p.appleWallet.addedAt.map { "ADDED \(ArrivalPassFormat.clock($0)) · SAME PASS AS THIS SCREEN" }
+                                 ?? "THE SAME PASS AS ON THIS SCREEN")
+                                .font(EType.mono(.micro)).tracking(0.6).foregroundStyle(palette.textSecondary)
+                        }
+                        Spacer()
+                        EusoSymbol("chevron.right", size: 14).foregroundStyle(palette.textSecondary)
+                    }
+                }
+                .padding(Space.s4)
+                .eusoCard()
+            }
+            .buttonStyle(.plain)
+            .disabled(p.appleWallet.passUrl == nil)
+        }
+    }
+
+    private var whatCheckingInDoes: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("WHAT CHECKING IN DOES").font(EType.mono(.micro)).tracking(1.0).foregroundStyle(Brand.blue)
+            Text("Gate staff scan this pass to check you in.")
+            Text("Checking in records your arrival and the appointment.")
+            Text("Unloading at a bay and handing over the load are separate steps.")
+        }
+        .font(.system(size: 14))
+        .foregroundStyle(palette.textPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(LinearGradient.esangSoft)
-        .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
-    }
-    private var esangPrimaryLine: String {
-        if let u = clock(pass?.validUntil) {
-            let dock = pass?.dockNumber.flatMap { $0.isEmpty ? nil : " dock \($0)" } ?? ""
-            return "Pass valid until \(u), present at the\(dock) gate."
-        }
-        return "Present this pass at the dock gate."
-    }
-
-    // MARK: CTA pair
-
-    private var ctaPair: some View {
-        HStack(spacing: Space.s3) {
-            // Secondary — back to the appointment detail (pushed-detail dismiss)
-            Button(action: { dismiss() }) {
-                Text("Appointment")
-                    .font(EType.title)
-                    .foregroundStyle(palette.textPrimary)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-            }
-            .background(palette.bgCardSoft)
-            .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
-                    .strokeBorder(palette.borderFaint, lineWidth: 1))
-
-            // Primary — check in at gate (REAL mutation)
-            CTAButton(
-                title: isCheckedIn ? "Checked in" : "Check in at gate",
-                action: { Task { await checkIn() } },
-                trailingIcon: isCheckedIn ? "checkmark" : "arrow.right",
-                isLoading: checkingIn)
-            .disabled(isCheckedIn || !isActive)
-            .opacity(isCheckedIn || !isActive ? 0.6 : 1)
-        }
-    }
-
-    // MARK: - Reusable bits
-
-    private func eyebrow(_ s: String) -> some View {
-        Text(s).font(.system(size: 9, weight: .heavy)).tracking(1.0)
-            .foregroundStyle(palette.textTertiary)
-    }
-    private func pill(_ s: String, fg: Color, bg: Color) -> some View {
-        Text(s)
-            .font(.system(size: 10, weight: .bold)).tracking(0.6)
-            .foregroundStyle(fg)
-            .padding(.horizontal, 12).padding(.vertical, 5)
-            .background(bg)
-            .clipShape(Capsule())
-    }
-    private func banner(_ text: String, tint: Color, icon: String) -> some View {
-        HStack(alignment: .top, spacing: Space.s2) {
-            Image(systemName: icon).foregroundStyle(tint)
-            Text(text).font(EType.caption).foregroundStyle(palette.textPrimary)
-            Spacer(minLength: 0)
-        }
-        .padding(Space.s3)
-        .background(tint.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
-    }
-    private func infoRow(icon: String, iconTint: Color, title: String, sub: String,
-                         trailing: String, trailingColor: Color, trailingMono: Bool) -> some View {
-        HStack(spacing: Space.s3) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous).fill(iconTint)
-                    .frame(width: 32, height: 32)
-                Image(systemName: icon).font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary).lineLimit(1).minimumScaleFactor(0.7)
-                Text(sub).font(.system(size: 10, weight: .bold)).tracking(0.4)
-                    .foregroundStyle(palette.textTertiary).lineLimit(1).minimumScaleFactor(0.7)
-            }
-            Spacer(minLength: Space.s2)
-            Text(trailing)
-                .font(trailingMono ? EType.mono(.caption) : .system(size: 11, weight: .bold))
-                .tracking(0.4)
-                .foregroundStyle(trailingColor)
-        }
         .padding(Space.s4)
-        .frame(minHeight: 56)
-        .eusoRow()
-    }
-
-    // MARK: - Loaders / actions (single REAL endpoint each — honest do/catch)
-
-    private func load() async {
-        loading = true; actionError = nil
-        struct In: Encodable { let appointmentId: String }
-        do {
-            let p: GatePass161 = try await EusoTripAPI.shared.query(
-                "appointments.getGatePass",
-                input: In(appointmentId: String(appointmentId)))
-            self.pass = p
-        } catch {
-            actionError = "Couldn’t load this gate pass. " +
-                ((error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription)
-        }
-        loading = false
-    }
-
-    private func checkIn() async {
-        guard isActive, !isCheckedIn else { return }
-        checkingIn = true; actionError = nil; actionAck = nil
-        defer { checkingIn = false }
-        struct In: Encodable { let appointmentId: String }
-        struct Out: Decodable { let success: Bool?; let queuePosition: Int?; let estimatedWait: Int? }
-        do {
-            let resp: Out = try await EusoTripAPI.shared.mutation(
-                "appointments.checkIn", input: In(appointmentId: String(appointmentId)))
-            if resp.success == true {
-                let q = resp.queuePosition ?? 0
-                actionAck = q > 0
-                    ? "Checked in · queue position \(q)."
-                    : "Checked in at the gate."
-                await load()   // re-read to reflect checked_in status
-            } else {
-                actionError = "Check-in returned no success flag, reload and try again."
-            }
-        } catch {
-            actionError = "Check-in failed. " +
-                ((error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription)
-        }
+        .eusoCard()
     }
 }
 
-// MARK: - Previews
-//
-// Sample values live ONLY here (0% mock doctrine — the live view shows decoded
-// data with em-dash fallbacks). These mirror the SVG's representative figures.
-
-#if DEBUG
-private extension GatePass161 {
-    static let sample = GatePass161(
-        passCode: "GP-7Q4K2M",
-        qrCodeData: "{\"passCode\":\"GP-7Q4K2M\"}",
-        passStatus: "active",
-        validFrom: "2026-05-23T13:00:00.000Z",
-        validUntil: "2026-05-23T17:00:00.000Z",
-        usedAt: nil,
-        appointmentId: "4182",
-        confirmationNumber: "CONF-004182",
-        appointmentType: "pickup",
-        appointmentStatus: "confirmed",
-        dockNumber: "12",
-        terminalId: "9",
-        facilityName: "Meridian Distribution Center",
-        scheduledDate: "2026-05-23",
-        scheduledTime: "13:00",
-        loadNumber: "EUSO-2026-04-16-004182",
-        originState: "MS",
-        destState: "NC",
-        distanceMiles: "612.0",
-        bolNumber: "4182",
-        driverId: nil)
+private extension String {
+    func ifEmpty(_ fallback: String) -> String { isEmpty ? fallback : self }
 }
 
-#Preview("161 · Driver Gate Pass · Night") {
-    DriverGatePass_161(appointmentId: 4182, previewPass: .sample)
+#Preview("161 · Driver · Arrival pass") {
+    ScrollView { DriverArrivalPassView(loadId: 1) }
+        .environmentObject(EusoTripSession())
         .preferredColorScheme(.dark)
-        .environment(\.palette, Theme.dark)
 }
-#endif
+
+private struct EusoOutlinedCTA: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    var cornerRadius: CGFloat = 12
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(shape.fill(scheme == .dark ? AnyShapeStyle(EusoControlFace.dark) : AnyShapeStyle(Color.white)))
+            .overlay(shape.strokeBorder(LinearGradient.primary, lineWidth: 1.5))
+            .clipShape(shape)
+    }
+}
+
+private func EusoSymbol(_ name: String, size: CGFloat) -> some View {
+    Image(systemName: name).font(.system(size: size))
+}
+
+struct DriverArrivalPassScreen: View {
+    let theme: Theme.Palette
+    var body: some View {
+        Shell(theme: theme) {
+            DriverArrivalPassView()
+        } nav: {
+            BottomNav(leading: driverNavLeading_161(),
+                      trailing: driverNavTrailing_161(),
+                      orbState: .idle)
+        }
+    }
+}
+
+private func driverNavLeading_161() -> [NavSlot] {
+    [NavSlot(label: "Home",  systemImage: "house",  isCurrent: false),
+     NavSlot(label: "Trips", systemImage: "truck.box",   isCurrent: true)]
+}
+private func driverNavTrailing_161() -> [NavSlot] {
+    [NavSlot(label: "Loads", systemImage: "shippingbox.fill", isCurrent: false),
+     NavSlot(label: "Me",    systemImage: "person",           isCurrent: false)]
+}
+
+private enum EusoControlFace {
+    static let dark = LinearGradient(
+        stops: [
+            .init(color: Color(hex: 0x182040), location: 0),
+            .init(color: Color(hex: 0x131628), location: 0.45),
+            .init(color: Color(hex: 0x131628), location: 0.7),
+            .init(color: Color(hex: 0x2A1838), location: 1)
+        ],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
+}
