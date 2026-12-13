@@ -33,8 +33,30 @@ final class EusoTripSession: ObservableObject {
         case signedIn
     }
 
-    @Published private(set) var phase: Phase = .booting
-    @Published private(set) var user: AuthUser?
+    private var authGeneration = 0
+    @Published private(set) var phase: Phase = .booting {
+        didSet { if phase != oldValue { authGeneration &+= 1 } }
+    }
+    @Published private(set) var user: AuthUser? {
+        didSet {
+            if oldValue?.id != user?.id || oldValue?.companyId != user?.companyId || oldValue?.role != user?.role {
+                authGeneration &+= 1
+            }
+        }
+    }
+
+    struct AuthenticatedScope: Hashable {
+        let generation: Int
+        let userID: String
+        let companyID: String?
+        let role: String
+    }
+
+    var authenticatedScope: AuthenticatedScope? {
+        guard phase == .signedIn, let user else { return nil }
+        return AuthenticatedScope(generation: authGeneration, userID: user.id,
+                                      companyID: user.companyId, role: user.role)
+    }
 
     private let api: EusoTripAPI
     private let keychain = EusoKeychain(service: "com.eusorone.EusoTrip.session")

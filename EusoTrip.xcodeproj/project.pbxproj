@@ -163,6 +163,7 @@
 		A66D0FA2CE1A4B7E0000D019 /* 066_TheHaulCosmetics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A66D0FA2CE1A4B7E0000D01A /* 066_TheHaulCosmetics.swift */; };
 		A67D0FA2CE1A4B7E0000D01B /* 067_MeProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = A67D0FA2CE1A4B7E0000D01C /* 067_MeProfile.swift */; };
 		A67D0FA2CE1A4B7E0000D11B /* 067A_DriverMeHubs.swift in Sources */ = {isa = PBXBuildFile; fileRef = A67D0FA2CE1A4B7E0000D11C /* 067A_DriverMeHubs.swift */; };
+		B3820FA2CE1A4B7E0000D11B /* ME72_DriverMarket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3820FA2CE1A4B7E0000D11C /* ME72_DriverMarket.swift */; };
 		A68D0FA0CE1A4B7E0000D029 /* 068_MeEarnings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A68D0FA0CE1A4B7E0000D02A /* 068_MeEarnings.swift */; };
 		A69D0FA2CE1A4B7E0000D02B /* 069_MeWallet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A69D0FA2CE1A4B7E0000D02C /* 069_MeWallet.swift */; };
 		A70D0FA2CE1A4B7E0000D01D /* 070_MeSettlements.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70D0FA2CE1A4B7E0000D01E /* 070_MeSettlements.swift */; };
@@ -1489,6 +1490,7 @@
 		A66D0FA2CE1A4B7E0000D01A /* 066_TheHaulCosmetics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = 066_TheHaulCosmetics.swift; sourceTree = "<group>"; };
 		A67D0FA2CE1A4B7E0000D01C /* 067_MeProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = 067_MeProfile.swift; sourceTree = "<group>"; };
 		A67D0FA2CE1A4B7E0000D11C /* 067A_DriverMeHubs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = 067A_DriverMeHubs.swift; sourceTree = "<group>"; };
+		B3820FA2CE1A4B7E0000D11C /* ME72_DriverMarket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ME72_DriverMarket.swift; sourceTree = "<group>"; };
 		A68D0FA0CE1A4B7E0000D02A /* 068_MeEarnings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = 068_MeEarnings.swift; sourceTree = "<group>"; };
 		A69D0FA2CE1A4B7E0000D02C /* 069_MeWallet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = 069_MeWallet.swift; sourceTree = "<group>"; };
 		A70D0FA2CE1A4B7E0000D01E /* 070_MeSettlements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = 070_MeSettlements.swift; sourceTree = "<group>"; };
@@ -2858,6 +2860,7 @@
 				A66D0FA2CE1A4B7E0000D01A /* 066_TheHaulCosmetics.swift */,
 				A67D0FA2CE1A4B7E0000D01C /* 067_MeProfile.swift */,
 				A67D0FA2CE1A4B7E0000D11C /* 067A_DriverMeHubs.swift */,
+				B3820FA2CE1A4B7E0000D11C /* ME72_DriverMarket.swift */,
 				A68D0FA0CE1A4B7E0000D02A /* 068_MeEarnings.swift */,
 				A69D0FA2CE1A4B7E0000D02C /* 069_MeWallet.swift */,
 				A70D0FA2CE1A4B7E0000D01E /* 070_MeSettlements.swift */,
@@ -4496,6 +4499,7 @@
 				A66D0FA2CE1A4B7E0000D019 /* 066_TheHaulCosmetics.swift in Sources */,
 				A67D0FA2CE1A4B7E0000D01B /* 067_MeProfile.swift in Sources */,
 				A67D0FA2CE1A4B7E0000D11B /* 067A_DriverMeHubs.swift in Sources */,
+				B3820FA2CE1A4B7E0000D11B /* ME72_DriverMarket.swift in Sources */,
 				A68D0FA0CE1A4B7E0000D029 /* 068_MeEarnings.swift in Sources */,
 				A69D0FA2CE1A4B7E0000D02B /* 069_MeWallet.swift in Sources */,
 				A70D0FA2CE1A4B7E0000D01D /* 070_MeSettlements.swift in Sources */,

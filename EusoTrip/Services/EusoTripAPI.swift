@@ -22,6 +22,8 @@ import UIKit
 
 // MARK: - Errors
 
+struct LaneWatchRecordMissing: Error {}
+
 enum EusoTripAPIError: Error, LocalizedError {
     case notConfigured
     case badURL
@@ -1808,6 +1810,20 @@ final class EusoTripAPI: ObservableObject {
                 throw EusoTripAPIError.forbidden(
                     EusoTripAPIError.humanize(inner.message ?? "You do not have access to this action.")
                 )
+            }
+            // Bare HTTP 404 responses can also mean a missing deployment.
+            if let path = req.url?.lastPathComponent,
+               ["marketPricing.getLaneWatchStatus", "marketPricing.stopWatchingLane"].contains(path),
+               inner.data?.path == path, code == "NOT_FOUND", httpStatus == 404,
+               inner.message == "We cannot find this watch. Check again." {
+                throw LaneWatchRecordMissing()
+            }
+            // A confirmed lane rejection permits a fresh selection. A lost reply does not.
+            if let path = req.url?.lastPathComponent,
+               ["marketPricing.watchLane", "marketPricing.stopWatchingLane"].contains(path),
+               inner.data?.path == path,
+               ["BAD_REQUEST": 400, "CONFLICT": 409][code] == httpStatus {
+                throw EusoTripAPIError.httpStatus(httpStatus, inner.message ?? "")
             }
             throw EusoTripAPIError.trpcError(
                 EusoTripAPIError.humanize(inner.message ?? "Request failed")

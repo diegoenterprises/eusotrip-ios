@@ -274,6 +274,7 @@ enum DriverMeHubCatalog {
         DriverMeSection(title: "AGREEMENTS", icon: "signature", cells: [
             DriverMeCell(icon: "doc.append",            label: "Agreements",          action: .screen("103")),
             DriverMeCell(icon: "doc.richtext",          label: "Rate sheets",         action: .screen("104")),
+            DriverMeCell(icon: "chart.line.uptrend.xyaxis", label: "Market intelligence", action: .screen("ME72")),
         ]),
     ]
 

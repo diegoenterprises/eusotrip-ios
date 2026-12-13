@@ -284,6 +284,7 @@ enum ScreenRegistry {
             .init(id: "067d",   title: "Driver · Me · Vehicle",     role: .driver) { p in AnyView(DriverMeVehicleHubScreen(theme: p)) },
             .init(id: "067e",   title: "Driver · Me · Operations",  role: .driver) { p in AnyView(DriverMeOperationsHubScreen(theme: p)) },
             .init(id: "067f",   title: "Driver · Me · The Haul",    role: .driver) { p in AnyView(DriverMeHaulHubScreen(theme: p)) },
+            .init(id: "ME72", title: "Me · Market intelligence",      role: .driver) { p in AnyView(MEMarketScreen(theme: p)) },
             .init(id: "067g",   title: "Driver · Me · Settings",    role: .driver) { p in AnyView(DriverMeSettingsHubScreen(theme: p)) },
             // EusoTrip Pulse (Apple Watch pairing) — registered for
             // BOTH roles so Driver and Shipper Me Settings hubs both
