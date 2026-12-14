@@ -22637,8 +22637,17 @@ struct InvoicesAPI {
         }
     }
 
-    /// Result of `sendInvoice`.
+    /// Exact request check. The invoice status can change after issuance.
+    struct IssueResult: Decodable {
+        let id: Int
+        let requestId: UUID
+        let status: String
+        let confirmed: Bool
+        let canRetry: Bool
+    }
+
     struct SendResult: Decodable {
+        let requestId: UUID?
         let id: Int
         let invoiceNumber: String
         let status: String
@@ -22757,14 +22766,17 @@ struct InvoicesAPI {
         )
     }
 
-    /// `invoices.sendInvoice` — generate the PDF (honest-degrades when
-    /// storage is unset) and advance draft → sent.
-    func sendInvoice(id: Int) async throws -> SendResult {
-        struct Input: Encodable { let id: Int }
-        return try await api.mutation(
-            "invoices.sendInvoice",
-            input: Input(id: id)
-        )
+    private struct IssueInput: Encodable {
+        let id: Int
+        let requestId: UUID
+    }
+
+    func getIssueResult(id: Int, requestId: UUID) async throws -> IssueResult {
+        try await api.query("invoices.getIssueResult", input: IssueInput(id: id, requestId: requestId))
+    }
+
+    func sendInvoice(id: Int, requestId: UUID) async throws -> SendResult {
+        try await api.mutation("invoices.sendInvoice", input: IssueInput(id: id, requestId: requestId))
     }
 
     /// `invoices.recordPayment` — record a partial or full payment;

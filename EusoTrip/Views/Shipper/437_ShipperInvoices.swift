@@ -29,6 +29,7 @@
 
 import SwiftUI
 import Network
+import CryptoKit
 
 // MARK: - 2-decimal money formatter (AR needs cents)
 //
@@ -83,9 +84,16 @@ private func termsLabel(_ terms: String?) -> String {
 // ============================================================================
 
 struct ShipperInvoicesScreen: View {
+    @EnvironmentObject private var session: EusoTripSession
     let theme: Theme.Palette
     var body: some View {
-        Shell(theme: theme) { ShipperInvoicesBody() } nav: { shipperLifecycleNav() }
+        Shell(theme: theme) {
+            if let scope = session.authenticatedScope {
+                ShipperInvoicesBody(scope: scope).id(scope)
+            } else {
+                Text("Sign in to view invoices.")
+            }
+        } nav: { shipperLifecycleNav() }
     }
 }
 
@@ -125,7 +133,10 @@ private struct ShipperInvoicesBody: View {
 
     @Environment(\.horizontalSizeClass) private var invoicesSizeClass
     /// W1FB08j: on the inner display the invoice opens beside the list.
-    @StateObject private var issueLog = InvoiceIssueLog()
+    @StateObject private var issueLog: InvoiceIssueLog
+    init(scope: EusoTripSession.AuthenticatedScope) {
+        _issueLog = StateObject(wrappedValue: InvoiceIssueLog(scope: scope))
+    }
     @State private var openedInvoiceId: Int? = nil
     private var invoiceLeaves: Bool { invoicesSizeClass == .regular }
     private var leafInvoiceId: Int? {
@@ -306,6 +317,10 @@ private struct ShipperInvoicesBody: View {
                         .font(.system(size: 15, weight: .bold)).monospacedDigit()
                         .foregroundStyle(r.total == nil ? Brand.warning : palette.textPrimary)
                 }
+                if let saved = issueLog.pending[r.id] {
+                    Text(saved.confirmed ? "Issue confirmed" : "Issue not confirmed")
+                        .font(.caption.monospaced()).foregroundStyle(saved.confirmed ? Brand.success : Brand.warning)
+                }
                 Text(dates(r)).font(.system(size: 13)).foregroundStyle(palette.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -438,7 +453,9 @@ struct ShipperInvoiceDetailBody: View {
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: Space.s4) {
-                if let d = detail {
+                if !sameAccount {
+                    Text("Reopen the invoice register.")
+                } else if let d = detail {
                     headerBlock(d.header)
                     if let banner = actionError {
                         LifecycleCard(accentDanger: true) {
@@ -613,15 +630,15 @@ struct ShipperInvoiceDetailBody: View {
     private func ctaRow(_ h: InvoicesAPI.InvoiceRow) -> some View {
         let status = h.status.lowercased()
         let canSend = status == "draft" && permitted
-        let canPay = ["sent", "partial", "overdue"].contains(status) && (h.balance ?? 0) > 0 && loadError == nil
+        let canPay = !busy && sameAccount && ["sent", "partial", "overdue"].contains(status) && (h.balance ?? 0) > 0 && loadError == nil
         VStack(spacing: 10) {
             if canSend {
                 let paused = !mayIssue
-                Button { Task { await send(h.id) } } label: {
+                Button { Task { await attempt(.issue) } } label: {
                     sendLabel
                 }.buttonStyle(.plain).disabled(sending || paused).opacity(paused ? 0.45 : 1)
                 if paused && !sending {
-                    Text("Check the invoice status to continue.").font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.textSecondary)
+                    Text(request == nil ? "Check the invoice status to continue." : "Review the original request.").font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.textSecondary)
                 }
             }
             if canPay {
@@ -779,95 +796,224 @@ struct ShipperInvoiceDetailBody: View {
         }
     }
 
-    // W1FB08t · Issue not confirmed: a send whose answer never arrived pauses Issue until a
-    // fresh read shows the invoice's real status.
-    private var unconfirmedSentAt: Date? { issueLog.pending[invoiceId] }
-    @State private var checkedAt: Date? = nil
-    @State private var checkedRequest: Date? = nil
-
+    // FB8N and FB8O. A register refresh is never a request receipt.
+    @EnvironmentObject private var session: EusoTripSession
+    @State private var reviewing = false
+    @AccessibilityFocusState private var reviewFocus: Bool
+    private var request: InvoiceRequest? { issueLog.pending[invoiceId] }
+    private var sameAccount: Bool { session.authenticatedScope == issueLog.scope }
+    private var busy: Bool { loading || sending || issueLog.running.contains(invoiceId) }
     private var mayIssue: Bool {
+        sameAccount && !issueLog.storageFailed && request == nil &&
         InvoiceIssuePolicy.allowed(permitted: permitted, expected: invoiceId,
             actual: detail?.header.id, status: detail?.header.status,
-            busy: loading || sending || issueLog.running.contains(invoiceId),
-            failed: loadError != nil, pending: unconfirmedSentAt, checked: checkedRequest)
+            busy: busy, failed: loadError != nil)
     }
 
-    private func send(_ id: Int) async {
-        guard id == invoiceId, mayIssue,
-              issueLog.running.insert(id).inserted else { return }
-        sending = true
+    private func mayRepeat(_ record: InvoiceRequest) -> Bool {
+        guard let row = detail?.header, record.matches(row), !record.sendHeld,
+              record.canResend else { return false }
+        return sameAccount && permitted && row.status == "draft" && !busy &&
+            loadError == nil && !issueLog.storageFailed
+    }
+
+    @MainActor private func attempt(_ action: InvoiceAttempt.Action) async {
+        guard sameAccount, let row = detail?.header, row.id == invoiceId, !busy,
+              !issueLog.storageFailed else { return }
+        var record: InvoiceRequest
+        switch action {
+        case .issue:
+            guard mayIssue else { return }
+            record = InvoiceRequest(row)
+        case .check:
+            guard let saved = request, !saved.checkHeld, !saved.confirmed else { return }
+            record = saved
+        case .resend:
+            guard let saved = request, reviewing, mayRepeat(saved) else { return }
+            record = saved
+        }
+        guard issueLog.running.insert(invoiceId).inserted else { return }
+        sending = action != .check
+        defer { sending = false; issueLog.running.remove(invoiceId) }
         actionError = nil
-        checkedAt = nil
-        checkedRequest = nil
-        issueLog.pending[id] = Date()
-        defer { sending = false; issueLog.running.remove(id) }
+        if action == .issue {
+            do {
+                let result = try await EusoTripAPI.shared.invoices.getIssueResult(id: invoiceId, requestId: record.key)
+                guard sameAccount, !Task.isCancelled, record.result(result) == .draft, request == nil else {
+                    actionError = "Could not verify the draft. Refresh the register."
+                    return
+                }
+            } catch {
+                actionError = "Could not check the draft. The request was not sent."
+                return
+            }
+        }
+        let index = record.history.count
+        record.history.append(InvoiceAttempt(action: action, time: Date()))
+        guard issueLog.save(record, for: invoiceId) else { return }
+        let api = EusoTripAPI.shared.invoices
         do {
-            let receipt = try await EusoTripAPI.shared.invoices.sendInvoice(id: id)
-            guard receipt.id == id, receipt.sent, !receipt.storageDegraded else { return }
-            await checkIssue()
+            if action == .check {
+                let reply = try await api.getIssueResult(id: invoiceId, requestId: record.key)
+                record.history[index].outcome = record.result(reply)
+            } else {
+                let receipt = try await api.sendInvoice(id: invoiceId, requestId: record.key)
+                if receipt.id == invoiceId, receipt.requestId == record.key, receipt.invoiceNumber == record.number,
+                   receipt.sent, !receipt.storageDegraded, InvoiceIssuePolicy.issued(receipt.status) {
+                    record.history[index].outcome = .confirmed
+                }
+            }
+        } catch EusoTripAPIError.forbidden {
+            record.history[index].outcome = .denied
+        } catch EusoTripAPIError.httpStatus(403, _) {
+            record.history[index].outcome = .denied
         } catch {
+            // Keep the durable unknown result. Never infer a refusal from a transport failure.
+        }
+        guard sameAccount, request?.key == record.key,
+              issueLog.save(record, for: invoiceId) else { return }
+        if record.confirmed || record.history[index].outcome == .changed {
+            reviewing = false
             await load()
-            actionError = "Check the invoice status before you try again."
+            if sameAccount { onChanged() }
         }
     }
 
-    private func checkIssue() async {
-        guard !loading else { return }
-        checkedAt = nil
-        checkedRequest = nil
-        await load()
-        guard loadError == nil, let h = detail?.header, h.id == invoiceId else {
-            actionError = "Could not check the invoice. Try again."
-            return
+    private func attemptText(_ outcome: InvoiceAttempt.Outcome) -> String {
+        switch outcome {
+        case .unknown: return "No confirmed result"
+        case .denied: return "Access denied"
+        case .draft: return "Still a draft"
+        case .confirmed: return "Issue confirmed"
+        case .changed: return "Invoice status changed"
         }
-        actionError = nil
-        checkedAt = Date()
-        checkedRequest = unconfirmedSentAt
-        if InvoiceIssuePolicy.issued(h.status) { onChanged() }
+    }
+
+    private func issueLine(_ title: String, _ value: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).font(.caption.monospaced()).fixedSize()
+                Spacer(minLength: 12)
+                Text(value).fixedSize()
+            }
+            VStack(alignment: .leading) {
+                Text(title).font(.caption.monospaced())
+                Text(value).fixedSize(horizontal: false, vertical: true)
+            }
+        }.accessibilityElement(children: .combine)
+    }
+
+    private func issueHistory(_ saved: InvoiceRequest) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            issueLine("Saved", saved.saved.formatted(date: .abbreviated, time: .shortened))
+            ForEach(saved.history.indices, id: \.self) { i in
+                let event = saved.history[i]
+                let label = event.action == .check ? "Check" : event.action == .issue ? "Issue" : "Send again"
+                let progress = i == saved.history.count - 1 && issueLog.running.contains(invoiceId)
+                let result = progress ? (sending ? "Sending…" : "Checking…") : attemptText(event.outcome)
+                issueLine(label, event.time.formatted(date: .abbreviated, time: .shortened) + " · " + result)
+                    .foregroundStyle(event.outcome == .confirmed ? Brand.success : Brand.warning)
+            }
+        }
+    }
+
+    private func recoveryButton(_ label: String, disabled: Bool, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            Text(label).font(.system(size: 13, weight: .semibold, design: .monospaced)).tracking(1)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .modifier(EusoOutlinedCTA(cornerRadius: 12))
+        }.buttonStyle(.plain).disabled(disabled).opacity(disabled ? 0.5 : 1)
+    }
+
+    @ViewBuilder private func issueReview(_ saved: InvoiceRequest, _ h: InvoicesAPI.InvoiceRow) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(saved.sendHeld ? "Cannot send this invoice" : "Issue not confirmed").font(.title2.bold())
+            VStack(alignment: .leading, spacing: 12) {
+                issueLine("Invoice", saved.number)
+                issueLine("Bill to", saved.company == h.shipperCompanyId ? h.customerName ?? "Unavailable" : "Unavailable")
+                issueLine("Load", saved.load.map { String($0) } ?? "Unavailable")
+                issueLine("Amount", invoiceCurrency(saved.currency) + " " +
+                    (saved.total?.formatted(.number.precision(.fractionLength(2))) ?? "Unavailable"))
+                Divider()
+                issueHistory(saved)
+            }.padding(16).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(LinearGradient.primary, lineWidth: 1))
+        }
+    }
+
+    private func reviewActions(_ saved: InvoiceRequest) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if issueLog.storageFailed {
+                Text("Could not save the request. Reopen the register.")
+            } else if saved.sendHeld || !permitted {
+                Text("You do not have permission to issue this invoice.")
+            } else if !busy && !saved.canResend && saved.history.last?.outcome != .changed {
+                Text("Check the result before you send this request again.")
+            } else if !busy && !mayRepeat(saved) {
+                Text("The invoice changed. Check the register.")
+            } else {
+                Text("Send the same request again. EusoTrip checks your access before it issues the invoice.")
+            }
+            recoveryButton(sending ? "Sending…" : "Send again", disabled: !mayRepeat(saved)) {
+                Task { await attempt(.resend) }
+            }
+            recoveryButton("Not now", disabled: busy) { reviewing = false }
+        }
     }
 
     @ViewBuilder private func issueNotConfirmed(_ h: InvoicesAPI.InvoiceRow) -> some View {
-        if let sent = unconfirmedSentAt, !sending {
-            let stillDraft = h.status.lowercased() == "draft"
-            let confirmed = checkedRequest == sent && InvoiceIssuePolicy.issued(h.status)
-            VStack(alignment: .leading, spacing: 10) {
-                Text(confirmed ? "ISSUE CONFIRMED" : "ISSUE NOT CONFIRMED")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(1)
-                    .foregroundStyle(confirmed ? Brand.success : Brand.warning)
-                HStack(alignment: .firstTextBaseline) {
-                    Text("REQUEST").font(.system(size: 10, design: .monospaced)).tracking(0.8).foregroundStyle(palette.textSecondary).frame(width: 90, alignment: .leading)
-                    Text("\(sent.formatted(date: .omitted, time: .shortened))").font(.system(size: 15, weight: .medium)).foregroundStyle(Brand.warning)
-                }
-                if let c = checkedAt {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("CHECKED").font(.system(size: 10, design: .monospaced)).tracking(0.8).foregroundStyle(palette.textSecondary).frame(width: 90, alignment: .leading)
-                        Text("\(c.formatted(date: .omitted, time: .shortened)) · \(stillDraft ? "not issued" : h.status.capitalized)")
-                            .font(.system(size: 15, weight: .medium))
+        if issueLog.storageFailed {
+            Text("Could not read or save the request. Reopen the register.").foregroundStyle(Brand.warning)
+        } else if let saved = request, sameAccount {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(saved.confirmed ? "ISSUE CONFIRMED" : "ISSUE NOT CONFIRMED")
+                    .font(.caption.monospaced()).foregroundStyle(saved.confirmed ? Brand.success : Brand.warning)
+                issueHistory(saved)
+                if saved.confirmed {
+                    recoveryButton("Done", disabled: busy || !InvoiceIssuePolicy.issued(h.status)) {
+                        issueLog.save(nil, for: invoiceId)
                     }
-                }
-                Text(confirmed ? "The invoice was issued." : checkedAt == nil ? "Check the invoice status before you try again."
-                     : stillDraft ? "The invoice is still a draft." : "Check the invoice status in the register.")
-                    .font(.system(size: 15)).foregroundStyle(palette.textPrimary).fixedSize(horizontal: false, vertical: true)
-                Button { Task { await checkIssue() } } label: {
-                    Text("CHECK THE RESULT").font(.system(size: 13, weight: .semibold, design: .monospaced)).tracking(1.4)
-                        .foregroundStyle(palette.textPrimary).frame(maxWidth: .infinity, minHeight: 48)
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(LinearGradient.primary, lineWidth: 1.5))
-                }.buttonStyle(.plain).disabled(loading || issueLog.running.contains(invoiceId))
-                if confirmed {
-                    Button { issueLog.pending[invoiceId] = nil; checkedAt = nil } label: {
-                        Text("DONE").font(.system(size: 13, weight: .semibold, design: .monospaced)).tracking(1.4)
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.borderSoft))
-                    }.buttonStyle(.plain)
+                } else {
+                    if saved.sendHeld {
+                        Text("You do not have permission to issue this invoice.")
+                    } else if saved.history.last?.outcome == .changed {
+                        Text("The invoice changed. Check the register.")
+                    } else if !saved.canResend {
+                        Text("Check the result before you send this request again.")
+                    }
+                    recoveryButton("Check the result", disabled: busy || saved.checkHeld) {
+                        Task { await attempt(.check) }
+                    }
+                    if saved.checkHeld { Text("You do not have access to this result.") }
+                    recoveryButton("Review the request", disabled: busy) { reviewing = true }
+                        .accessibilityFocused($reviewFocus)
                 }
             }
             .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(LinearGradient.primary, lineWidth: 1).opacity(0.7))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(LinearGradient.primary, lineWidth: 1))
+            .sheet(isPresented: $reviewing, onDismiss: { reviewFocus = true }) {
+                if let current = request, sameAccount {
+                    GeometryReader { bounds in
+                        ScrollView {
+                            if bounds.size.width >= 700 {
+                                HStack(alignment: .top, spacing: 48) {
+                                    issueReview(current, h).frame(maxWidth: .infinity)
+                                    reviewActions(current).frame(maxWidth: .infinity).padding(.top, 44)
+                                }
+                            } else {
+                                VStack(alignment: .leading, spacing: 24) {
+                                    issueReview(current, h)
+                                    reviewActions(current)
+                                }
+                            }
+                        }.padding(24)
+                    }.interactiveDismissDisabled(busy)
+                }
+            }
         }
     }
 
     private func recordPayment() async {
-        guard !submitting, amountIsValid, let previous = detail?.header.amountPaid,
+        guard sameAccount, !busy, !submitting, amountIsValid, let previous = detail?.header.amountPaid,
               let v = Double(paymentAmount.trimmingCharacters(in: .whitespaces)) else { return }
         submitting = true
         actionError = nil
@@ -1249,12 +1395,12 @@ struct ShipperInvoiceCreateBody: View {
 // MARK: - Previews
 
 #Preview("437 · Invoices · Night") {
-    ShipperInvoicesScreen(theme: Theme.dark)
+    ShipperInvoicesScreen(theme: Theme.dark).environmentObject(EusoTripSession())
         .environmentObject(EusoTripSession())
         .preferredColorScheme(.dark)
 }
 #Preview("437 · Invoices · Day") {
-    ShipperInvoicesScreen(theme: Theme.light)
+    ShipperInvoicesScreen(theme: Theme.light).environmentObject(EusoTripSession())
         .environmentObject(EusoTripSession())
         .preferredColorScheme(.light)
 }
@@ -1264,9 +1410,127 @@ private func invoiceCurrency(_ raw: String?) -> String {
     return code.count == 3 && code.allSatisfy({ $0.isASCII && $0.isLetter }) ? code : "Currency unavailable"
 }
 
+struct InvoiceAttempt: Codable, Equatable {
+    enum Action: String, Codable { case issue, check, resend }
+    enum Outcome: String, Codable { case unknown, denied, draft, confirmed, changed }
+    let action: Action
+    var outcome: Outcome = .unknown
+    let time: Date
+}
+
+struct InvoiceRequest: Codable, Equatable {
+    let id: Int
+    let key: UUID
+    let number: String
+    let company: Int?
+    let load: Int?
+    let total: Double?
+    let currency: String?
+    let saved: Date
+    var history: [InvoiceAttempt] = []
+    var sendHeld: Bool { history.contains { $0.action != .check && $0.outcome == .denied } }
+    var checkHeld: Bool { history.contains { $0.action == .check && $0.outcome == .denied } }
+    var confirmed: Bool { history.last?.outcome == .confirmed }
+
+    init(_ row: InvoicesAPI.InvoiceRow) {
+        id = row.id
+        key = UUID()
+        number = row.invoiceNumber
+        company = row.shipperCompanyId
+        load = row.loadId
+        total = row.total
+        currency = row.currency
+        saved = Date()
+    }
+
+    var canResend: Bool {
+        guard !sendHeld, !confirmed, let last = history.last, last.outcome != .changed else { return false }
+        // A separate refusal to read does not grant or revoke write access.
+        return checkHeld || (last.action == .check && last.outcome == .draft)
+    }
+
+    func matches(_ row: InvoicesAPI.InvoiceRow) -> Bool {
+        id == row.id && number == row.invoiceNumber && company == row.shipperCompanyId &&
+        load == row.loadId && total == row.total && currency == row.currency
+    }
+
+    func result(_ reply: InvoicesAPI.IssueResult) -> InvoiceAttempt.Outcome {
+        guard reply.id == id, reply.requestId == key else { return .unknown }
+        if reply.confirmed && !reply.canRetry && InvoiceIssuePolicy.issued(reply.status) { return .confirmed }
+        if reply.status == "draft" && !reply.confirmed && reply.canRetry { return .draft }
+        if !reply.canRetry && (reply.status == "void" || InvoiceIssuePolicy.issued(reply.status)) { return .changed }
+        return .unknown
+    }
+}
+
+struct InvoiceRequestStore {
+    let file: URL
+
+    static func name(user: String, company: String?, role: String) throws -> String {
+        let identity = try JSONEncoder().encode([user, company, role])
+        return SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func read() throws -> [Int: InvoiceRequest] {
+        do {
+            let rows = try JSONDecoder().decode([Int: InvoiceRequest].self, from: Data(contentsOf: file))
+            guard rows.allSatisfy({ $0.key > 0 && $0.key == $0.value.id && !$0.value.history.isEmpty })
+            else { throw CocoaError(.fileReadCorruptFile) }
+            return rows
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return [:]
+        }
+    }
+
+    func write(_ value: [Int: InvoiceRequest], replacing previous: [Int: InvoiceRequest]) throws {
+        guard try read() == previous else { throw CocoaError(.fileWriteUnknown) }
+        let bytes = try JSONEncoder().encode(value)
+        #if os(iOS)
+        try bytes.write(to: file, options: [.atomic, .completeFileProtection])
+        #else
+        try bytes.write(to: file, options: .atomic)
+        #endif
+    }
+}
+
+@MainActor
 final class InvoiceIssueLog: ObservableObject {
-    @Published var pending: [Int: Date] = [:]
+    @Published private(set) var pending: [Int: InvoiceRequest] = [:]
     @Published var running: Set<Int> = []
+    @Published private(set) var storageFailed = false
+    let scope: EusoTripSession.AuthenticatedScope
+    private var store: InvoiceRequestStore?
+
+    init(scope: EusoTripSession.AuthenticatedScope) {
+        self.scope = scope
+        do {
+            let name = try InvoiceRequestStore.name(user: scope.userID, company: scope.companyID, role: scope.role)
+            var folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                appropriateFor: nil, create: true).appendingPathComponent("InvoiceRequests", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
+            let storage = InvoiceRequestStore(file: folder.appendingPathComponent(name))
+            pending = try storage.read()
+            store = storage
+        } catch { storageFailed = true }
+    }
+
+    @discardableResult
+    func save(_ request: InvoiceRequest?, for id: Int) -> Bool {
+        guard let store, !storageFailed else { return false }
+        var updated = pending
+        updated[id] = request
+        do {
+            try store.write(updated, replacing: pending)
+            pending = updated
+            return true
+        } catch {
+            storageFailed = true
+            return false
+        }
+    }
 }
 
 private final class NetworkReachabilityProbe: ObservableObject {
@@ -1373,9 +1637,9 @@ private struct StatusBoxMaterial: ViewModifier {
 
 private enum InvoiceIssuePolicy {
     static func allowed(permitted: Bool, expected: Int, actual: Int?, status: String?,
-                        busy: Bool, failed: Bool, pending: Date?, checked: Date?) -> Bool {
+                        busy: Bool, failed: Bool) -> Bool {
         permitted && expected > 0 && actual == expected && status?.lowercased() == "draft"
-            && !busy && !failed && (pending == nil || pending == checked)
+            && !busy && !failed
     }
 
     static func issued(_ status: String) -> Bool {
