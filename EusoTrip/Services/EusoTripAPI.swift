@@ -8072,32 +8072,90 @@ struct GamificationAPI {
 
     /// Canonical response shape — three buckets as the backend returns them.
     struct MissionsResponse: Decodable {
-        let active: [Mission]
-        let completed: [Mission]
-        let available: [Mission]
+        let active, completed, available: [Mission]
+        let countryKnown, countryCounted: Bool?
     }
 
     struct GetMissionsInput: Encodable {
         let type: String?
         let category: String?
+        var expectedUserId: Int? = nil
     }
 
-    /// `gamification.getMissions` — query with optional `type` /
-    /// `category` filters that mirror the server zod input. Omit both to
-    /// ask for every mission the role can run.
-    func getMissions(type: String? = nil, category: String? = nil) async throws -> MissionsResponse {
+    func getMissions(type: String? = nil, category: String? = nil, expectedUserId: Int? = nil) async throws -> MissionsResponse {
         try await api.query(
             "gamification.getMissions",
-            input: GetMissionsInput(type: type, category: category)
+            input: GetMissionsInput(type: type, category: category, expectedUserId: expectedUserId)
         )
     }
-
-    // MARK: Mutations
 
     struct MissionActionResult: Decodable {
         let success: Bool
         let message: String?
         let xpRecorded: Int?
+    }
+
+    enum MissionChange: String, Encodable {
+        case start, claim, cancel
+        var endpoint: String {
+            switch self {
+            case .start: return "gamification.startMission"
+            case .claim: return "gamification.claimMissionReward"
+            case .cancel: return "gamification.cancelMission"
+            }
+        }
+    }
+
+    struct MissionCommand: Encodable {
+        let expectedUserId: Int
+        let missionId: Int
+        let requestKey: String
+        let action: MissionChange
+        enum CodingKeys: String, CodingKey { case expectedUserId, missionId, requestKey }
+
+        init?(_ action: MissionChange, owner: Int, id: Int, completion: String?) {
+            guard owner > 0, id > 0 || (id < 0 && action == .start) else { return nil }
+            self.action = action
+            expectedUserId = owner
+            missionId = id
+            if action == .claim {
+                guard let stamp = completion, !stamp.isEmpty, stamp.utf8.count <= 64,
+                      stamp == stamp.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+                requestKey = "ios-claim-\(id)-\(stamp)"
+            } else {
+                requestKey = "ios-\(action.rawValue)-\(UUID().uuidString)"
+            }
+        }
+    }
+
+    struct MissionReceipt: Decodable {
+        let success: Bool?
+        let outcome, action, requestKey, receiptId, message: String?
+        let requestedMissionId, xpRecorded: Int?
+
+        func confirmed(_ command: MissionCommand, lookup: Bool = false) -> MissionActionResult? {
+            guard lookup ? (outcome == "recorded" && success != false) : (success == true && outcome == nil),
+                  action == command.action.rawValue, requestKey == command.requestKey,
+                  requestedMissionId == command.missionId,
+                  receiptId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+                  (xpRecorded ?? 0) >= 0 else { return nil }
+            return .init(success: true, message: nil, xpRecorded: command.action == .claim ? xpRecorded : nil)
+        }
+    }
+
+    func changeMission(_ command: MissionCommand) async throws -> MissionActionResult {
+        if let receipt: MissionReceipt = try? await api.mutation(command.action.endpoint, input: command) {
+            if let result = receipt.confirmed(command) { return result }
+            if receipt.success == false {
+                return .init(success: false, message: receipt.message ?? "Check the mission status.", xpRecorded: nil)
+            }
+        }
+        // A lost response does not authorize another write. Look up the same request.
+        struct Lookup: Encodable { let expectedUserId: Int; let requestKey: String }
+        let lookup = Lookup(expectedUserId: command.expectedUserId, requestKey: command.requestKey)
+        let saved: MissionReceipt = try await api.query("gamification.checkMissionRequest", input: lookup)
+        return saved.confirmed(command, lookup: true)
+            ?? .init(success: false, message: "Change not confirmed. Check Missions before you retry.", xpRecorded: nil)
     }
 
     struct MissionIdInput: Encodable { let missionId: Int }
@@ -8109,29 +8167,6 @@ struct GamificationAPI {
     func startMission(missionId: Int) async throws -> MissionActionResult {
         try await api.mutation(
             "gamification.startMission",
-            input: MissionIdInput(missionId: missionId)
-        )
-    }
-
-    /// `gamification.claimMissionReward` — moves a `completed` mission to
-    /// `claimed` and credits `xpReward` onto the driver's gamification
-    /// profile. Returns `success: false` with a message when the mission
-    /// has not yet reached 100% progress or was already claimed.
-    func claimMissionReward(missionId: Int) async throws -> MissionActionResult {
-        try await api.mutation(
-            "gamification.claimMissionReward",
-            input: MissionIdInput(missionId: missionId)
-        )
-    }
-
-    /// `gamification.cancelMission` — abandons an active (`in_progress` /
-    /// `not_started`) mission so the driver can start a new one. Returns
-    /// `success: false` with a message when the mission isn't in the
-    /// caller's active set or is already completed / claimed / cancelled
-    /// (gamification.ts:1033). Mirrors the start/claim shape exactly.
-    func cancelMission(missionId: Int) async throws -> MissionActionResult {
-        try await api.mutation(
-            "gamification.cancelMission",
             input: MissionIdInput(missionId: missionId)
         )
     }

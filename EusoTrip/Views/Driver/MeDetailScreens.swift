@@ -2888,27 +2888,7 @@ struct HaulMissionsTab: View {
         let countryCounted: Bool?
         let countryKnown: Bool?
     }
-    private struct Claim: Encodable {
-        let missionId: Int
-        let requestKey: String
-
-        init?(_ id: Int, completion: String?) {
-            guard id > 0, let completion, !completion.isEmpty, completion.utf8.count <= 64 else { return nil }
-            missionId = id
-            // Receipts are scoped to the account on the server.
-            requestKey = "ios-claim-\(id)-\(completion)"
-        }
-    }
-    private struct Receipt: Decodable {
-        let success: Bool
-        let action, requestKey, receiptId: String?
-        let requestedMissionId, xpRecorded: Int?
-        func matches(_ claim: Claim) -> Bool {
-            success && action == "claim" && requestKey == claim.requestKey
-                && requestedMissionId == claim.missionId && receiptId?.isEmpty == false
-        }
-    }
-    @State private var owner: AuthUser?
+    @State private var owner: EusoTripSession.AuthenticatedScope?
     @State private var response: Roster?
     @State private var isLoading: Bool = false
     @State private var lastError: String?
@@ -2921,7 +2901,7 @@ struct HaulMissionsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s3) {
-            if let note = actionNote {
+            if owner == session.authenticatedScope, let note = actionNote {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "info.circle.fill")
                         .font(.system(size: 12))
@@ -2956,8 +2936,8 @@ struct HaulMissionsTab: View {
                     subtitle: err
                 )
                 Button("Try again") { Task { await refresh() } }
-            } else if let r = response, owner == session.user {
-                if r.countryCounted != true {
+            } else if let r = response, owner == session.authenticatedScope {
+                if r.countryCounted != true || r.countryKnown != true {
                     EusoEmptyState(systemImage: "flag.checkered", title: "Missions are unavailable",
                         subtitle: r.countryKnown == true ? "Missions are not available in your country yet." : "Check the country in your profile.",
                         comingSoon: false)
@@ -2991,26 +2971,29 @@ struct HaulMissionsTab: View {
                 }
             }
         }
-        .task(id: session.user) {
+        .task(id: session.authenticatedScope) {
             response = nil
             actionNote = nil
-            owner = session.user
+            mutatingId = nil
+            lastError = nil
+            isLoading = false
+            owner = session.authenticatedScope
             await refresh()
         }
     }
 
     private func refresh() async {
-        guard let user = session.user, user == owner else { return }
+        guard let user = session.authenticatedScope, user == owner, let id = Int(user.userID), id > 0 else { return }
         isLoading = true
         lastError = nil
         defer { if owner == user { isLoading = false } }
         do {
             let roster: Roster = try await EusoTripAPI.shared.query("gamification.getMissions",
-                input: GamificationAPI.GetMissionsInput(type: nil, category: nil))
-            guard !Task.isCancelled, session.user == user, owner == user else { return }
+                input: GamificationAPI.GetMissionsInput(type: nil, category: nil, expectedUserId: id))
+            guard !Task.isCancelled, session.authenticatedScope == user, owner == user else { return }
             response = roster
         } catch {
-            guard !Task.isCancelled, session.user == user, owner == user else { return }
+            guard !Task.isCancelled, session.authenticatedScope == user, owner == user else { return }
             response = nil
             lastError = "Check your connection. Try again."
         }
@@ -3172,78 +3155,33 @@ struct HaulMissionsTab: View {
         return "\(fmt(current)) / \(fmt(target))\(suffix)"
     }
 
-    private func start(_ m: GamificationAPI.Mission) async {
-        await runMutation(m) {
-            try await EusoTripAPI.shared.gamification.startMission(missionId: m.id)
-        }
-    }
+    private func start(_ m: GamificationAPI.Mission) async { await runMutation(.start, m) }
+    private func claim(_ m: GamificationAPI.Mission) async { await runMutation(.claim, m) }
+    private func cancel(_ m: GamificationAPI.Mission) async { await runMutation(.cancel, m) }
 
-    private func claim(_ m: GamificationAPI.Mission) async {
-        guard let claim = Claim(m.id, completion: m.completedAt) else {
-            actionNote = "The completion time is missing. Refresh Missions."
+    @MainActor private func runMutation(_ action: GamificationAPI.MissionChange, _ mission: GamificationAPI.Mission) async {
+        guard mutatingId == nil, let user = session.authenticatedScope, owner == user,
+              let id = Int(user.userID), let response, response.countryCounted == true,
+              response.countryKnown == true else { return }
+        guard (response.active + response.available + response.completed).contains(mission),
+              let command = GamificationAPI.MissionCommand(action, owner: id, id: mission.id, completion: mission.completedAt) else {
+            actionNote = "Check the mission status. Refresh Missions."
             await refresh()
             return
         }
-        await runMutation(m, onSuccess: { mission, receipt in
-            onClaimReveal(HaulClaimReveal(
-                id: mission.id,
-                missionName: mission.name,
-                recordedXP: receipt.xpRecorded.flatMap { $0 > 0 ? $0 : nil }
-            ))
-        }) {
-            let receipt: Receipt = try await EusoTripAPI.shared.mutation(
-                "gamification.claimMissionReward", input: claim)
-            guard receipt.matches(claim) else {
-                return .init(success: false, message: "Claim not confirmed. Check Missions before you retry.", xpRecorded: nil)
-            }
-            return .init(success: true, message: nil, xpRecorded: receipt.xpRecorded)
-        }
-    }
-
-    private func cancel(_ m: GamificationAPI.Mission) async {
-        await runMutation(m) {
-            try await EusoTripAPI.shared.gamification.cancelMission(missionId: m.id)
-        }
-    }
-
-    /// Shared mutation runner. Owns the spinner window (`mutatingId`)
-    /// INDEPENDENTLY of the follow-up refresh — it resets `mutatingId` the
-    /// instant the mutation returns, so a slow or cancelled `refresh()` can
-    /// never freeze the CTA on "Starting…/Claiming…/Cancelling…". That
-    /// coupling (the old `defer { mutatingId = nil }` running *after*
-    /// `await refresh()`) was the founder's stuck-button bug. It also
-    /// surfaces the server's `success:false` reason (HOS block, already in
-    /// progress, 10-active cap, "can't cancel while a load is in progress")
-    /// as an honest banner instead of silently reverting to "Start mission".
-    private func runMutation(
-        _ m: GamificationAPI.Mission,
-        onSuccess: ((GamificationAPI.Mission, GamificationAPI.MissionActionResult) -> Void)? = nil,
-        _ action: @escaping () async throws -> GamificationAPI.MissionActionResult
-    ) async {
-        guard mutatingId == nil, let user = session.user, owner == user, response?.countryCounted == true else { return }
-        mutatingId = m.id
+        mutatingId = mission.id
         actionNote = nil
-        let result: GamificationAPI.MissionActionResult
-        do {
-            result = try await action()
-        } catch {
-            mutatingId = nil
-            guard owner == user, session.user == user else { return }
-            actionNote = "Change not confirmed. Check Missions before you retry."
-            await refresh()
-            return
-        }
+        let result = try? await EusoTripAPI.shared.gamification.changeMission(command)
+        guard owner == user, session.authenticatedScope == user else { return }
         mutatingId = nil
-        guard owner == user, session.user == user else { return }
-        if !result.success {
-            actionNote = result.message ?? "This action is unavailable."
-            await refresh()
-            return
+        if let result, result.success {
+            if action == .claim {
+                onClaimReveal(HaulClaimReveal(id: mission.id, missionName: mission.name,
+                    recordedXP: result.xpRecorded.flatMap { $0 > 0 ? $0 : nil }))
+            }
+        } else {
+            actionNote = result?.message ?? "Change not confirmed. Check Missions before you retry."
         }
-        // Success hook (e.g. the claim Recognition reveal) fires AFTER
-        // mutatingId is cleared and independently of refresh(), so the CTA
-        // can never freeze and the reveal never blocks on the network.
-        onSuccess?(m, result)
         await refresh()
     }
 }

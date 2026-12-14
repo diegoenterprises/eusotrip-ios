@@ -884,8 +884,17 @@ final class TheHaulMissionsStore: BaseDynamicStore<TheHaulMissionsStore.Snapshot
         value.totalCount == 0 ? .empty : .loaded(value)
     }
 
+    private let owner: Int
+    init(owner: Int) {
+        self.owner = owner
+        super.init()
+    }
+
     override func fetch() async throws -> Snapshot {
-        let response = try await EusoTripAPI.shared.gamification.getMissions()
+        let response = try await EusoTripAPI.shared.gamification.getMissions(expectedUserId: owner)
+        guard response.countryCounted == true, response.countryKnown == true else {
+            throw MissionAccessError(known: response.countryKnown == true)
+        }
         return Snapshot(
             active:    response.active.map    { Self.row(from: $0, bucket: .active) },
             completed: response.completed.map { Self.row(from: $0, bucket: .completed) },
@@ -904,109 +913,10 @@ final class TheHaulMissionsStore: BaseDynamicStore<TheHaulMissionsStore.Snapshot
         )
     }
 
-    // MARK: Mutations
-
-    /// Start a not-yet-started mission. Refreshes the snapshot on success
-    /// so the row moves from `available` → `active` in one trip.
-    /// Returns the server's reason string when the call fails; the caller
-    /// can surface it in a toast.
-    @discardableResult
-    func startMission(missionId: Int) async -> String? {
-        do {
-            let result = try await EusoTripAPI.shared.gamification
-                .startMission(missionId: missionId)
-            await refresh()
-            return result.success ? nil : (result.message ?? "Couldn't start this mission.")
-        } catch {
-            if !DynamicStoreUtil.isTransientCancellation(error) {
-                lastError = error
-            }
-            return error.localizedDescription
-        }
-    }
-
-    /// Claim the reward for a completed mission. Optimistically removes
-    /// the row from `completed` the moment the call returns so the UI
-    /// doesn't flash back into "claim" state between the mutation and
-    /// the refresh response.
-    @discardableResult
-    func claimMissionReward(missionId: Int) async -> String? {
-        do {
-            let result = try await EusoTripAPI.shared.gamification
-                .claimMissionReward(missionId: missionId)
-            if result.success, case .loaded(var snap) = state {
-                snap = Snapshot(
-                    active:    snap.active,
-                    completed: snap.completed.filter { $0.id != missionId },
-                    available: snap.available
-                )
-                state = foldState(snap)
-            }
-            await refresh()
-            return result.success ? nil : (result.message ?? "Couldn't claim this reward.")
-        } catch {
-            if !DynamicStoreUtil.isTransientCancellation(error) {
-                lastError = error
-            }
-            return error.localizedDescription
-        }
-    }
-
-    /// Cancel an in-flight or available mission. Optimistically flips the
-    /// matching row to `available` (the bucket that holds `cancelled` /
-    /// `expired` rows) the moment the call returns so the 061 UI doesn't
-    /// flash the mission back into the Active list between the mutation and
-    /// the refresh response. Returns the server's reason string on failure,
-    /// or nil on success — the caller can surface it in a toast.
-    @discardableResult
-    func cancelMission(missionId: Int) async -> String? {
-        do {
-            let result = try await EusoTripAPI.shared.gamification
-                .cancelMission(missionId: missionId)
-            if result.success, case .loaded(var snap) = state {
-                // Pull the row out of whichever bucket holds it, mark it
-                // cancelled, and drop it into `available` (which carries the
-                // cancelled / expired states per the Bucket doc above).
-                let hit = (snap.active + snap.completed + snap.available)
-                    .first { $0.id == missionId }
-                var cancelledRow: Row?
-                if let hit {
-                    let cancelledRaw = GamificationAPI.Mission(
-                        id: hit.raw.id,
-                        code: hit.raw.code,
-                        name: hit.raw.name,
-                        description: hit.raw.description,
-                        type: hit.raw.type,
-                        category: hit.raw.category,
-                        targetType: hit.raw.targetType,
-                        targetValue: hit.raw.targetValue,
-                        targetUnit: hit.raw.targetUnit,
-                        rewardType: hit.raw.rewardType,
-                        rewardValue: hit.raw.rewardValue,
-                        xpReward: hit.raw.xpReward,
-                        currentProgress: hit.raw.currentProgress,
-                        status: "cancelled",
-                        completedAt: hit.raw.completedAt,
-                        startsAt: hit.raw.startsAt,
-                        endsAt: hit.raw.endsAt
-                    )
-                    cancelledRow = Self.row(from: cancelledRaw, bucket: .available)
-                }
-                snap = Snapshot(
-                    active:    snap.active.filter    { $0.id != missionId },
-                    completed: snap.completed.filter { $0.id != missionId },
-                    available: snap.available.filter { $0.id != missionId }
-                        + (cancelledRow.map { [$0] } ?? [])
-                )
-                state = foldState(snap)
-            }
-            await refresh()
-            return result.success ? nil : (result.message ?? "Couldn't cancel this mission.")
-        } catch {
-            if !DynamicStoreUtil.isTransientCancellation(error) {
-                lastError = error
-            }
-            return error.localizedDescription
+    private struct MissionAccessError: LocalizedError {
+        let known: Bool
+        var errorDescription: String? {
+            known ? "Missions are unavailable in this country." : "Check the country in your profile."
         }
     }
 }

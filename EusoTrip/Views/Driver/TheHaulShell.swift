@@ -215,10 +215,11 @@ struct TheHaulShell: View {
 // MARK: - Screen wrapper (Shell + BottomNav; registry id "060")
 
 struct TheHaulShellScreen: View {
+    @EnvironmentObject private var session: EusoTripSession
     let theme: Theme.Palette
     var body: some View {
         Shell(theme: theme) {
-            TheHaulShell()
+            TheHaulShell().id(session.authenticatedScope)
         } nav: {
             BottomNav(
                 leading: driverNavLeading_haul(),
