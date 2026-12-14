@@ -22492,6 +22492,7 @@ struct InvoicesAPI {
     /// (total − amountPaid). Money fields tolerate string-or-number.
     struct InvoiceRow: Decodable, Identifiable, Hashable {
         let id: Int
+        let canIssue: Bool
         let invoiceNumber: String
         let shipperCompanyId: Int?
         let customerName: String?
@@ -22515,13 +22516,15 @@ struct InvoicesAPI {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: DynamicKey.self)
             func k(_ s: String) -> DynamicKey { DynamicKey(s) }
-            id              = (try? c.decode(Int.self, forKey: k("id"))) ?? 0
+            id = try c.decode(Int.self, forKey: k("id"))
+            guard id > 0 else { throw DecodingError.dataCorruptedError(forKey: k("id"), in: c, debugDescription: "Invalid invoice ID") }
+            canIssue = (try? c.decode(Bool.self, forKey: k("canIssue"))) == true
             invoiceNumber   = (try? c.decode(String.self, forKey: k("invoiceNumber"))) ?? "-"
             shipperCompanyId = try? c.decode(Int.self, forKey: k("shipperCompanyId"))
             customerName    = try? c.decode(String.self, forKey: k("customerName"))
             loadId          = try? c.decode(Int.self, forKey: k("loadId"))
             settlementId    = try? c.decode(Int.self, forKey: k("settlementId"))
-            status          = (try? c.decode(String.self, forKey: k("status"))) ?? "draft"
+            status          = (try? c.decode(String.self, forKey: k("status"))) ?? "unknown"
             subtotal        = InvoicesAPI.flexDoubleOpt(c, k("subtotal"))
             tax             = InvoicesAPI.flexDoubleOpt(c, k("tax"))
             total           = InvoicesAPI.flexDoubleOpt(c, k("total"))
@@ -22769,6 +22772,7 @@ struct InvoicesAPI {
     func recordPayment(
         id: Int,
         amount: Double,
+        expectedAmountPaid: Double,
         method: String = "ach",
         reference: String? = nil,
         paidAt: String? = nil
@@ -22776,6 +22780,7 @@ struct InvoicesAPI {
         struct Input: Encodable {
             let id: Int
             let amount: Double
+            let expectedAmountPaid: Double
             let method: String
             let reference: String?
             let paidAt: String?
@@ -22783,7 +22788,7 @@ struct InvoicesAPI {
         return try await api.mutation(
             "invoices.recordPayment",
             input: Input(
-                id: id, amount: amount, method: method,
+                id: id, amount: amount, expectedAmountPaid: expectedAmountPaid, method: method,
                 reference: reference, paidAt: paidAt
             )
         )

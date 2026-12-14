@@ -28,6 +28,7 @@
 //
 
 import SwiftUI
+import Network
 
 // MARK: - 2-decimal money formatter (AR needs cents)
 //
@@ -88,240 +89,320 @@ struct ShipperInvoicesScreen: View {
     }
 }
 
+// MARK: - Invoices & AR list (W1WB72 on the phone)
+//
+// The spine; Invoices & AR with Refresh; the figure (invoices in the list)
+// and its sentence: each amount shows its currency, and amounts aren't added
+// across invoices or currencies, so the list has no total. The status tabs
+// with counts; the ledger, each invoice in three lines: number and load with
+// the status beside its mark; bill to with the amount and its currency; the
+// dates as the list returns them ("not recorded" when absent). Each row opens
+// its invoice (issue / payment / void live there). New invoice is quiet.
+
 private struct ShipperInvoicesBody: View {
     @Environment(\.palette) private var palette
     @Environment(\.rolePushDetail) private var pushDetail
+    @StateObject private var network = NetworkReachabilityProbe()
 
     @State private var rows: [InvoicesAPI.InvoiceRow] = []
-    @State private var statusFilter: String? = nil
+    @State private var tab: String? = nil
     @State private var loading = true
     @State private var loadError: String? = nil
-    /// Last-good cache shown instantly on re-entry so a refresh never
-    /// blanks the ledger (no-lingering-load doctrine).
+    @State private var loadedAt: Date? = nil
+    @State private var registerRequest = UUID()
     @State private var hasLoadedOnce = false
 
-    private let filters: [(String?, String)] = [
-        (nil, "All"),
-        ("draft", "Draft"),
-        ("sent", "Sent"),
-        ("partial", "Partial"),
-        ("overdue", "Overdue"),
-        ("paid", "Paid"),
+    private let tabs: [(String?, String)] = [
+        (nil, "All"), ("draft", "Draft"), ("sent", "Sent"), ("partial", "Partial"),
+        ("overdue", "Overdue"), ("paid", "Paid"), ("void", "Void"),
     ]
 
+    private func key(_ r: InvoicesAPI.InvoiceRow) -> String {
+        let s = r.status.lowercased()
+        return s == "voided" ? "void" : (s == "partially_paid" ? "partial" : s)
+    }
+    private var shown: [InvoicesAPI.InvoiceRow] { tab.map { t in rows.filter { key($0) == t } } ?? rows }
+
+    @Environment(\.horizontalSizeClass) private var invoicesSizeClass
+    /// W1FB08j: on the inner display the invoice opens beside the list.
+    @StateObject private var issueLog = InvoiceIssueLog()
+    @State private var openedInvoiceId: Int? = nil
+    private var invoiceLeaves: Bool { invoicesSizeClass == .regular }
+    private var leafInvoiceId: Int? {
+        if let openedInvoiceId, shown.contains(where: { $0.id == openedInvoiceId }) { return openedInvoiceId }
+        return shown.first?.id
+    }
+
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: Space.s4) {
-                header
-                if !rows.isEmpty { summaryStrip }
-                filterStrip
-                content
-                Color.clear.frame(height: 96)
+        GeometryReader { area in
+            if invoiceLeaves && area.size.width >= 760 {
+                HStack(alignment: .top, spacing: 0) {
+                    listColumn(true).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    Color.clear.frame(width: 44)
+                    Group {
+                        if let id = leafInvoiceId {
+                            ShipperInvoiceDetailBody(invoiceId: id, issueLog: issueLog, permitted: rows.first(where: { $0.id == id })?.canIssue == true, onChanged: { Task { await reloadInPlace() } }).id(id)
+                        } else {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Open an invoice").font(.system(size: 22, weight: .heavy)).foregroundStyle(palette.textPrimary)
+                                Text("Select an invoice to view it.").font(.system(size: 15)).foregroundStyle(palette.textSecondary)
+                            }
+                            .padding(.top, 60).padding(.horizontal, 20)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+
+            } else {
+                listColumn(false)
             }
-            .padding(.horizontal, 14).padding(.top, 56)
+        }
+    }
+
+    private func listColumn(_ useLeaves: Bool) -> some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                spine
+                head.padding(.top, 18)
+                content(useLeaves).padding(.top, 18)
+                Color.clear.frame(height: 110)
+            }
+            .padding(.horizontal, 20).padding(.top, 56)
         }
         .task { if !hasLoadedOnce { await load() } }
         .refreshable { await load() }
     }
 
-    // MARK: Header + create CTA
+    private var spine: some View {
+        HStack(spacing: 8) {
+            Circle().fill(network.isOnline ? Brand.success : Brand.warning).frame(width: 7, height: 7)
+            Text(network.isOnline
+                 ? (loadedAt.map { "Updated \($0.formatted(date: .omitted, time: .shortened)) · invoices you issue" } ?? "Invoices you issue")
+                 : "Offline · Last update\(loadedAt.map { " at " + $0.formatted(date: .omitted, time: .shortened) } ?? "")")
+                .font(.system(size: 13, weight: .medium)).foregroundStyle(palette.textSecondary).lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 8)
+        .overlay(alignment: .bottom) { Rectangle().fill(palette.borderFaint).frame(height: 1) }
+    }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "doc.plaintext.fill")
-                    .font(.system(size: 9, weight: .heavy)).foregroundStyle(LinearGradient.diagonal)
-                Text("SHIPPER · INVOICES & AR")
-                    .font(.system(size: 9, weight: .heavy)).tracking(1.0).foregroundStyle(LinearGradient.diagonal)
-            }
+    private var head: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Invoices")
-                    .font(.system(size: 22, weight: .heavy)).foregroundStyle(palette.textPrimary)
+                Text("Invoices & AR").font(.system(size: 34, weight: .bold)).tracking(-0.5).foregroundStyle(palette.textPrimary)
                 Spacer()
-                Button { openCreate() } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                        Text("New invoice")
-                    }
-                    .font(.system(size: 12, weight: .heavy)).tracking(0.3)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(LinearGradient.diagonal).clipShape(Capsule())
-                }.buttonStyle(.plain)
+                Button(network.isOnline ? "Refresh" : "Offline") { Task { await load() } }
+                    .font(.system(size: 15, weight: .semibold)).underline(network.isOnline)
+                    .foregroundStyle(network.isOnline ? Brand.blue : palette.textTertiary)
+                    .disabled(!network.isOnline || loading)
+                    .frame(minHeight: 44)
             }
-        }
-    }
-
-    // MARK: AR summary strip (outstanding + overdue, computed from the page)
-    //
-    // Computed from the ROWS already on screen — never a separate
-    // fabricated total. Honest "across N invoices" subtext.
-
-    private var summaryStrip: some View {
-        let outstanding = rows
-            .filter { !["paid", "void"].contains($0.status.lowercased()) }
-            .reduce(0.0) { $0 + ($1.balance ?? 0) }
-        let overdue = rows
-            .filter { $0.status.lowercased() == "overdue" }
-            .reduce(0.0) { $0 + ($1.balance ?? 0) }
-        return HStack(spacing: 10) {
-            LifecycleStatTile(
-                label: "OUTSTANDING",
-                value: usd2(outstanding, allowZero: true),
-                icon: "hourglass"
-            )
-            LifecycleStatTile(
-                label: "OVERDUE",
-                value: usd2(overdue, allowZero: true),
-                icon: "exclamationmark.triangle.fill",
-                danger: overdue > 0
-            )
-        }
-    }
-
-    private var filterStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(filters, id: \.1) { f in
-                    Button { Task { statusFilter = f.0; await load() } } label: {
-                        Text(f.1)
-                            .font(.system(size: 11, weight: .heavy)).tracking(0.4)
-                            .foregroundStyle(statusFilter == f.0 ? .white : palette.textPrimary)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .background(statusFilter == f.0
-                                        ? AnyShapeStyle(LinearGradient.diagonal)
-                                        : AnyShapeStyle(palette.tintNeutral))
-                            .clipShape(Capsule())
-                    }.buttonStyle(.plain)
+            if hasLoadedOnce && loadError == nil {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text("\(rows.count)").font(.system(size: 44, weight: .bold)).monospacedDigit().foregroundStyle(palette.textPrimary)
+                    Text("invoice\(rows.count == 1 ? "" : "s") in the list").font(.system(size: 16)).foregroundStyle(palette.textSecondary)
                 }
+                Text("Amounts are shown in their own currency. No combined total is shown.")
+                    .font(.system(size: 15)).foregroundStyle(palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            Button { openCreate() } label: {
+                Text("New invoice").font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.primary)
+                    .padding(.horizontal, 16).frame(minHeight: 44)
+                    .modifier(EusoOutlinedCTA(cornerRadius: 12))
+            }
+            .buttonStyle(.plain).disabled(!network.isOnline)
+            .padding(.top, 2)
         }
     }
 
     @ViewBuilder
-    private var content: some View {
-        if loading && rows.isEmpty {
-            ForEach(0..<3, id: \.self) { _ in invoiceSkeleton }
-        } else if let err = loadError, rows.isEmpty {
-            errorCard(err)
-        } else if rows.isEmpty {
-            EusoEmptyState(
-                systemImage: "doc.text.magnifyingglass",
-                title: "No invoices",
-                subtitle: statusFilter.map { "Nothing matches the \($0) filter." }
-                    ?? "Issue your first invoice from a delivered load or settlement.",
-                cta: (label: "New invoice", action: { openCreate() })
-            )
-        } else {
-            // Inline error banner over stale cache (refresh failed but we
-            // keep the last-good ledger visible — no-lingering-load).
-            if let err = loadError {
-                LifecycleCard(accentWarning: true) {
-                    LifecycleSection(label: "COULDN'T REFRESH", icon: "wifi.exclamationmark")
-                    Text(err).font(EType.caption).foregroundStyle(palette.textSecondary)
+    private func content(_ useLeaves: Bool) -> some View {
+        if loading && !hasLoadedOnce {
+            VStack(alignment: .leading, spacing: 16) {
+                ForEach(0..<4, id: \.self) { _ in
+                    VStack(alignment: .leading, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 4).fill(palette.textTertiary.opacity(0.10)).frame(width: 180, height: 13)
+                        RoundedRectangle(cornerRadius: 4).fill(palette.textTertiary.opacity(0.10)).frame(height: 10)
+                    }
                 }
             }
-            ForEach(rows) { row in
-                Button { openDetail(row.id) } label: { invoiceRow(row) }
-                    .buttonStyle(.plain)
+            .padding(18).modifier(HomePanelMaterial(cornerRadius: 22))
+            .accessibilityLabel("Loading invoices")
+        } else if loadError != nil, rows.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 10) {
+                    WeatherIcons.utility(.alert, size: 18, tint: Brand.danger)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Could not load invoices").font(.system(size: 17, weight: .bold)).foregroundStyle(Brand.danger)
+                        Text("Refresh the register to check the amounts.")
+                            .font(.system(size: 14)).foregroundStyle(palette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14).modifier(StatusBoxMaterial(color: Brand.danger))
+                Button { Task { await load() } } label: {
+                    Text("Try again").font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.primary)
+                        .padding(.horizontal, 14).frame(minHeight: 44).modifier(EusoOutlinedCTA(cornerRadius: 12))
+                }.buttonStyle(.plain)
             }
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 18) {
+                        ForEach(tabs, id: \.1) { t in
+                            let n = t.0.map { k in rows.filter { key($0) == k }.count } ?? rows.count
+                            Button { withAnimation(.easeOut(duration: 0.15)) { tab = t.0 } } label: {
+                                VStack(spacing: 6) {
+                                    HStack(spacing: 4) {
+                                        Text(t.1).font(.system(size: 16, weight: tab == t.0 ? .bold : .medium))
+                                        Text("\(n)").font(.system(size: 14)).monospacedDigit().foregroundStyle(palette.textSecondary)
+                                    }
+                                    .foregroundStyle(tab == t.0 ? palette.textPrimary : palette.textSecondary)
+                                    Rectangle().fill(tab == t.0 ? AnyShapeStyle(palette.textPrimary) : AnyShapeStyle(Color.clear)).frame(height: 2)
+                                }
+                                .frame(minHeight: 40)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(tab == t.0 ? .isSelected : [])
+                        }
+                    }
+                }
+                if shown.isEmpty {
+                    Text(rows.isEmpty ? "No invoice yet. Create one from a delivered load." : "No invoice is \(tabs.first { $0.0 == tab }?.1.lowercased() ?? "here").")
+                        .font(.system(size: 15)).foregroundStyle(palette.textSecondary).padding(.vertical, 10)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(shown) { r in
+                            Rectangle().fill(palette.borderFaint).frame(height: 1)
+                            row(r, useLeaves)
+                        }
+                    }
+                }
+                if loadError != nil {
+                    Text("Refresh failed. The list shows the previous results.")
+                        .font(.system(size: 13)).foregroundStyle(Brand.warning)
+                }
+            }
+            .padding(18).modifier(HomePanelMaterial(cornerRadius: 22))
         }
     }
 
-    private func invoiceRow(_ r: InvoicesAPI.InvoiceRow) -> some View {
-        LifecycleCard {
-            HStack {
-                Text(r.invoiceNumber)
-                    .font(.system(size: 13, weight: .heavy)).foregroundStyle(palette.textPrimary)
-                    .monospacedDigit()
-                Spacer()
-                StatusPill(text: r.status, kind: invoiceStatusKind(r.status))
+    private func row(_ r: InvoicesAPI.InvoiceRow, _ useLeaves: Bool) -> some View {
+        Button { openDetail(r.id, useLeaves) } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(r.invoiceNumber).font(.system(size: 16, weight: .bold)).foregroundStyle(palette.textPrimary)
+                    if let l = r.loadId { Text("· load \(l)").font(.system(size: 14)).foregroundStyle(palette.textSecondary) }
+                    Spacer(minLength: 6)
+                    Circle().fill(tint(r)).frame(width: 7, height: 7)
+                    Text(word(r)).font(.system(size: 14, weight: .semibold)).foregroundStyle(palette.textPrimary)
+                }
+                HStack {
+                    Text("Bill to \(r.customerName ?? "not recorded")").font(.system(size: 14)).foregroundStyle(palette.textSecondary).lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text(r.total.map { "\(invoiceCurrency(r.currency)) \($0.formatted(.number.precision(.fractionLength(2))))" } ?? "amount not recorded")
+                        .font(.system(size: 15, weight: .bold)).monospacedDigit()
+                        .foregroundStyle(r.total == nil ? Brand.warning : palette.textPrimary)
+                }
+                Text(dates(r)).font(.system(size: 13)).foregroundStyle(palette.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            LifecycleRow(label: "Customer", value: dashIfEmpty(r.customerName))
-            LifecycleRow(label: "Total", value: usd2(r.total))
-            LifecycleRow(label: "Balance due", value: usd2(r.balance, allowZero: r.status.lowercased() == "paid"))
-            LifecycleRow(label: "Due", value: dueDisplay(r.dueAt))
+            .padding(.vertical, 12)
+            .overlay {
+                if useLeaves && leafInvoiceId == r.id {
+                    RoundedRectangle(cornerRadius: 12).strokeBorder(LinearGradient.primary, lineWidth: 1.5)
+                        .padding(.horizontal, -8)
+                }
+            }
+            .accessibilityAddTraits(useLeaves && leafInvoiceId == r.id ? .isSelected : [])
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
-    private var invoiceSkeleton: some View {
-        LifecycleCard {
-            HStack {
-                RoundedRectangle(cornerRadius: 4).fill(palette.tintNeutral).frame(width: 120, height: 13)
-                Spacer()
-                RoundedRectangle(cornerRadius: 8).fill(palette.tintNeutral).frame(width: 54, height: 18)
-            }
-            ForEach(0..<3, id: \.self) { _ in
-                RoundedRectangle(cornerRadius: 4).fill(palette.tintNeutral).frame(height: 12)
-            }
-        }
-        .redacted(reason: .placeholder)
-    }
-
-    private func errorCard(_ err: String) -> some View {
-        LifecycleCard(accentDanger: true) {
-            LifecycleSection(label: "COULDN'T LOAD", icon: "exclamationmark.triangle.fill")
-            Text(err).font(EType.caption).foregroundStyle(palette.textSecondary)
-            Button { Task { await load() } } label: {
-                Text("Retry")
-                    .font(.system(size: 11, weight: .heavy)).tracking(0.6).foregroundStyle(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(LinearGradient.diagonal).clipShape(Capsule())
-            }.buttonStyle(.plain)
+    private func word(_ r: InvoicesAPI.InvoiceRow) -> String {
+        switch key(r) {
+        case "draft": return "Draft"
+        case "sent": return "Sent"
+        case "partial": return "Partly paid"
+        case "overdue": return "Overdue"
+        case "paid": return "Paid"
+        case "void": return "Void"
+        default: return r.status.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
+    private func tint(_ r: InvoicesAPI.InvoiceRow) -> Color {
+        switch key(r) {
+        case "paid": return Brand.success
+        case "overdue": return Brand.danger
+        case "partial", "sent": return Brand.blue
+        case "void": return palette.textTertiary
+        default: return Brand.warning
+        }
+    }
+    private func dates(_ r: InvoicesAPI.InvoiceRow) -> String {
+        func d(_ s: String?) -> String {
+            guard let s, let x = parse(s) else { return "not recorded" }
+            return x.formatted(.dateTime.month(.abbreviated).day().year())
+        }
+        var bits = ["Issued \(d(r.issuedAt))", "due \(d(r.dueAt))"]
+        if key(r) == "paid" { bits.append("paid \(d(r.paidAt))") }
+        else if key(r) == "partial", let b = r.balance { bits.append("\(invoiceCurrency(r.currency)) \(b.formatted(.number.precision(.fractionLength(2)))) still open") }
+        return bits.joined(separator: " · ")
+    }
+    private func parse(_ s: String) -> Date? {
+        let a = ISO8601DateFormatter(); a.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let b = ISO8601DateFormatter(); b.formatOptions = [.withInternetDateTime]
+        return a.date(from: s) ?? b.date(from: s)
+    }
 
-    // MARK: Nav (push in-stack via the shared detail layer)
-
-    private func openDetail(_ id: Int) {
+    private func openDetail(_ id: Int, _ useLeaves: Bool) {
+        if useLeaves { withAnimation(.easeOut(duration: 0.2)) { openedInvoiceId = id }; return }
         guard let pushDetail else { return }
         pushDetail("Invoice") {
-            AnyView(ShipperInvoiceDetailBody(invoiceId: id, onChanged: {
-                Task { await reloadInPlace() }
-            }))
+            AnyView(ShipperInvoiceDetailBody(invoiceId: id, issueLog: issueLog, permitted: rows.first(where: { $0.id == id })?.canIssue == true, onChanged: { Task { await reloadInPlace() } }))
         }
     }
 
     private func openCreate() {
         guard let pushDetail else { return }
         pushDetail("New invoice") {
-            AnyView(ShipperInvoiceCreateBody(onCreated: {
-                Task { await reloadInPlace() }
-            }))
+            AnyView(ShipperInvoiceCreateBody(onCreated: { Task { await reloadInPlace() } }))
         }
     }
-
-    // MARK: Load
 
     private func load() async {
+        let request = UUID()
+        registerRequest = request
         loading = true
-        loadError = nil
-        defer { loading = false; hasLoadedOnce = true }
+        defer {
+            if registerRequest == request { loading = false; hasLoadedOnce = true }
+        }
         do {
-            let env = try await EusoTripAPI.shared.invoices.listInvoices(
-                status: statusFilter, mineAsIssuer: true
-            )
-            rows = env.invoices
+            var register = InvoiceRegisterPages()
+            repeat {
+                let page = try await EusoTripAPI.shared.invoices.listInvoices(
+                    status: nil, mineAsIssuer: true, limit: 250, offset: register.rows.count)
+                guard registerRequest == request else { return }
+                if try register.append(page.invoices, total: page.total) { break }
+            } while true
+            rows = register.rows
+            loadError = nil
+            loadedAt = Date()
         } catch {
-            loadError = (error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription
+            guard registerRequest == request else { return }
+            rows = []
+            openedInvoiceId = nil
+            loadedAt = nil
+            loadError = "Refresh the invoice register."
         }
     }
 
-    /// Silent re-fetch (after a detail mutation) that keeps the current
-    /// ledger on screen if it fails — no spinner flash.
-    private func reloadInPlace() async {
-        do {
-            let env = try await EusoTripAPI.shared.invoices.listInvoices(
-                status: statusFilter, mineAsIssuer: true
-            )
-            rows = env.invoices
-            loadError = nil
-        } catch {
-            // Keep the last-good rows; surface the failure non-destructively.
-            loadError = (error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription
-        }
-    }
+    private func reloadInPlace() async { await load() }
 }
+
 
 // ============================================================================
 // MARK: - 2) Invoice DETAIL (pushed in-stack)
@@ -330,6 +411,8 @@ private struct ShipperInvoicesBody: View {
 struct ShipperInvoiceDetailBody: View {
     @Environment(\.palette) private var palette
     let invoiceId: Int
+    @ObservedObject var issueLog: InvoiceIssueLog
+    let permitted: Bool
     /// Called after any mutation (send / payment / void) so the parent
     /// list re-fetches.
     let onChanged: () -> Void
@@ -359,10 +442,11 @@ struct ShipperInvoiceDetailBody: View {
                     headerBlock(d.header)
                     if let banner = actionError {
                         LifecycleCard(accentDanger: true) {
-                            LifecycleSection(label: "ACTION FAILED", icon: "exclamationmark.triangle.fill")
+                            LifecycleSection(label: "CHECK THE RESULT", icon: "exclamationmark.triangle.fill")
                             Text(banner).font(EType.caption).foregroundStyle(palette.textSecondary)
                         }
                     }
+                    issueNotConfirmed(d.header)
                     summaryCard(d.header)
                     lineItemsCard(d.lineItems)
                     totalsCard(d.header)
@@ -377,8 +461,8 @@ struct ShipperInvoiceDetailBody: View {
                         Text(err).font(EType.caption).foregroundStyle(palette.textSecondary)
                         Button { Task { await load() } } label: {
                             Text("Retry").font(.system(size: 11, weight: .heavy)).tracking(0.6)
-                                .foregroundStyle(.white).padding(.horizontal, 14).padding(.vertical, 8)
-                                .background(LinearGradient.diagonal).clipShape(Capsule())
+                                .foregroundStyle(Color.primary).padding(.horizontal, 14).padding(.vertical, 8)
+                                .modifier(EusoOutlinedCTA(cornerRadius: 12))
                         }.buttonStyle(.plain)
                     }
                 } else {
@@ -398,6 +482,11 @@ struct ShipperInvoiceDetailBody: View {
 
     // MARK: Header
 
+    private func invoiceMoney(_ amount: Double?) -> String {
+        guard let value = amount, value.isFinite else { return "—" }
+        return invoiceCurrency(detail?.header.currency) + " " + value.formatted(.number.precision(.fractionLength(2)))
+    }
+
     private func headerBlock(_ h: InvoicesAPI.InvoiceRow) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -415,7 +504,7 @@ struct ShipperInvoiceDetailBody: View {
     private func summaryCard(_ h: InvoicesAPI.InvoiceRow) -> some View {
         LifecycleCard(accentGradient: true) {
             LifecycleSection(label: "BALANCE DUE", icon: "creditcard")
-            Text(usd2(h.balance, allowZero: h.status.lowercased() == "paid"))
+            Text(invoiceMoney(h.balance))
                 .font(.system(size: 28, weight: .heavy)).foregroundStyle(palette.textPrimary)
                 .monospacedDigit()
             HStack(spacing: 10) {
@@ -442,7 +531,7 @@ struct ShipperInvoiceDetailBody: View {
                             Text(dashIfEmpty(li.description))
                                 .font(EType.bodyStrong).foregroundStyle(palette.textPrimary)
                             Spacer(minLength: Space.s2)
-                            Text(usd2(li.amount, allowZero: true))
+                            Text(invoiceMoney(li.amount))
                                 .font(EType.bodyStrong).foregroundStyle(palette.textPrimary).monospacedDigit()
                         }
                         Text(lineDetail(li))
@@ -458,7 +547,7 @@ struct ShipperInvoiceDetailBody: View {
 
     private func lineDetail(_ li: InvoicesAPI.InvoiceLine) -> String {
         let qty = li.qty.map { $0 == $0.rounded() ? String(Int($0)) : String(format: "%.3f", $0) } ?? "—"
-        let rate = usd2(li.rate, allowZero: true)
+        let rate = invoiceMoney(li.rate)
         let taxFlag = li.taxable ? " · taxable" : ""
         return "\(qty) × \(rate)\(taxFlag)"
     }
@@ -466,15 +555,15 @@ struct ShipperInvoiceDetailBody: View {
     private func totalsCard(_ h: InvoicesAPI.InvoiceRow) -> some View {
         LifecycleCard {
             LifecycleSection(label: "TOTALS", icon: "sum")
-            LifecycleRow(label: "Subtotal", value: usd2(h.subtotal, allowZero: true))
-            LifecycleRow(label: "Tax", value: usd2(h.tax, allowZero: true))
-            LifecycleRow(label: "Total", value: usd2(h.total, allowZero: true))
-            LifecycleRow(label: "Paid", value: usd2(h.amountPaid, allowZero: true))
+            LifecycleRow(label: "Subtotal", value: invoiceMoney(h.subtotal))
+            LifecycleRow(label: "Tax", value: invoiceMoney(h.tax))
+            LifecycleRow(label: "Total", value: invoiceMoney(h.total))
+            LifecycleRow(label: "Paid", value: invoiceMoney(h.amountPaid))
             Divider().overlay(palette.borderFaint)
             HStack {
                 Text("Balance due").font(EType.bodyStrong).foregroundStyle(palette.textPrimary)
                 Spacer()
-                Text(usd2(h.balance, allowZero: h.status.lowercased() == "paid"))
+                Text(invoiceMoney(h.balance))
                     .font(.system(size: 16, weight: .heavy))
                     .foregroundStyle(h.status.lowercased() == "overdue" ? Brand.danger : palette.textPrimary)
                     .monospacedDigit()
@@ -523,13 +612,17 @@ struct ShipperInvoiceDetailBody: View {
     @ViewBuilder
     private func ctaRow(_ h: InvoicesAPI.InvoiceRow) -> some View {
         let status = h.status.lowercased()
-        let canSend = status == "draft"
-        let canPay = !["paid", "void"].contains(status)
+        let canSend = status == "draft" && permitted
+        let canPay = ["sent", "partial", "overdue"].contains(status) && (h.balance ?? 0) > 0 && loadError == nil
         VStack(spacing: 10) {
             if canSend {
+                let paused = !mayIssue
                 Button { Task { await send(h.id) } } label: {
                     sendLabel
-                }.buttonStyle(.plain).disabled(sending)
+                }.buttonStyle(.plain).disabled(sending || paused).opacity(paused ? 0.45 : 1)
+                if paused && !sending {
+                    Text("Check the invoice status to continue.").font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.textSecondary)
+                }
             }
             if canPay {
                 Button {
@@ -542,9 +635,9 @@ struct ShipperInvoiceDetailBody: View {
                         Image(systemName: "dollarsign.circle.fill")
                         Text("Record payment")
                     }
-                    .font(.system(size: 14, weight: .heavy)).foregroundStyle(LinearGradient.diagonal)
+                    .font(.system(size: 14, weight: .heavy)).foregroundStyle(LinearGradient.primary)
                     .frame(maxWidth: .infinity).padding(.vertical, 13)
-                    .overlay(Capsule().strokeBorder(LinearGradient.diagonal, lineWidth: 1.5))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(LinearGradient.primary, lineWidth: 1.5))
                 }.buttonStyle(.plain)
             }
             if status == "void" {
@@ -561,13 +654,13 @@ struct ShipperInvoiceDetailBody: View {
 
     private var sendLabel: some View {
         HStack(spacing: 6) {
-            if sending { ProgressView().tint(.white) }
+            if sending { ProgressView().tint(palette.textPrimary) }
             else { Image(systemName: "paperplane.fill") }
-            Text(sending ? "Sending…" : "Send invoice")
+            Text(sending ? "Issuing…" : "Issue invoice")
         }
-        .font(.system(size: 14, weight: .heavy)).foregroundStyle(.white)
+        .font(.system(size: 14, weight: .heavy)).foregroundStyle(Color.primary)
         .frame(maxWidth: .infinity).padding(.vertical, 14)
-        .background(LinearGradient.diagonal).clipShape(Capsule())
+        .modifier(EusoOutlinedCTA(cornerRadius: 12))
         .opacity(sending ? 0.7 : 1)
     }
 
@@ -580,11 +673,11 @@ struct ShipperInvoiceDetailBody: View {
                     if let h = detail?.header {
                         LifecycleCard {
                             LifecycleRow(label: "Invoice", value: h.invoiceNumber)
-                            LifecycleRow(label: "Balance due", value: usd2(h.balance, allowZero: true))
+                            LifecycleRow(label: "Balance due", value: invoiceMoney(h.balance))
                         }
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("AMOUNT").font(.system(size: 9, weight: .heavy)).tracking(0.8)
+                        Text("AMOUNT").font(.system(size: 11, weight: .bold)).tracking(0.8)
                             .foregroundStyle(palette.textTertiary)
                         TextField("0.00", text: $paymentAmount)
                             .keyboardType(.decimalPad)
@@ -594,13 +687,13 @@ struct ShipperInvoiceDetailBody: View {
                             .clipShape(RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
                         if let h = detail?.header, let bal = h.balance {
                             Button { paymentAmount = String(format: "%.2f", bal) } label: {
-                                Text("Pay full balance · \(usd2(bal, allowZero: true))")
-                                    .font(.system(size: 11, weight: .heavy)).foregroundStyle(LinearGradient.diagonal)
+                                Text("Use full balance · \(invoiceMoney(bal))")
+                                    .font(.system(size: 11, weight: .heavy)).foregroundStyle(LinearGradient.primary)
                             }.buttonStyle(.plain)
                         }
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("METHOD").font(.system(size: 9, weight: .heavy)).tracking(0.8)
+                        Text("METHOD").font(.system(size: 11, weight: .bold)).tracking(0.8)
                             .foregroundStyle(palette.textTertiary)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
@@ -608,19 +701,21 @@ struct ShipperInvoiceDetailBody: View {
                                     Button { paymentMethod = m.0 } label: {
                                         Text(m.1)
                                             .font(.system(size: 11, weight: .heavy))
-                                            .foregroundStyle(paymentMethod == m.0 ? .white : palette.textPrimary)
+                                            .foregroundStyle(palette.textPrimary)
                                             .padding(.horizontal, 12).padding(.vertical, 6)
                                             .background(paymentMethod == m.0
-                                                        ? AnyShapeStyle(LinearGradient.diagonal)
+                                                        ? AnyShapeStyle(Brand.blue.opacity(0.18))
                                                         : AnyShapeStyle(palette.tintNeutral))
-                                            .clipShape(Capsule())
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(LinearGradient.primary, lineWidth: paymentMethod == m.0 ? 1.5 : 0))
                                     }.buttonStyle(.plain)
                                 }
                             }
                         }
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("REFERENCE (OPTIONAL)").font(.system(size: 9, weight: .heavy)).tracking(0.8)
+                        Text("REFERENCE (OPTIONAL)").font(.system(size: 11, weight: .bold)).tracking(0.8)
                             .foregroundStyle(palette.textTertiary)
                         TextField("Check #, wire ref, confirmation…", text: $paymentReference)
                             .font(EType.body).foregroundStyle(palette.textPrimary)
@@ -633,12 +728,12 @@ struct ShipperInvoiceDetailBody: View {
                     }
                     Button { Task { await recordPayment() } } label: {
                         HStack(spacing: 6) {
-                            if submitting { ProgressView().tint(.white) }
+                            if submitting { ProgressView().tint(palette.textPrimary) }
                             Text(submitting ? "Recording…" : "Record payment")
                         }
-                        .font(.system(size: 15, weight: .heavy)).foregroundStyle(.white)
+                        .font(.system(size: 15, weight: .heavy)).foregroundStyle(Color.primary)
                         .frame(maxWidth: .infinity).padding(.vertical, 14)
-                        .background(LinearGradient.diagonal).clipShape(Capsule())
+                        .modifier(EusoOutlinedCTA(cornerRadius: 12))
                         .opacity((submitting || !amountIsValid) ? 0.6 : 1)
                     }.buttonStyle(.plain).disabled(submitting || !amountIsValid)
                 }
@@ -657,8 +752,10 @@ struct ShipperInvoiceDetailBody: View {
     }
 
     private var amountIsValid: Bool {
-        guard let v = Double(paymentAmount.trimmingCharacters(in: .whitespaces)), v > 0 else { return false }
-        return true
+        guard let h = detail?.header, h.id == invoiceId, h.amountPaid != nil,
+              let due = h.balance, let value = Double(paymentAmount.trimmingCharacters(in: .whitespaces)),
+              value.isFinite, value > 0, value <= due else { return false }
+        return Double(String(format: "%.2f", value)) == value
     }
 
     // MARK: Actions
@@ -668,31 +765,110 @@ struct ShipperInvoiceDetailBody: View {
         loadError = nil
         defer { loading = false }
         do {
-            detail = try await EusoTripAPI.shared.invoices.getInvoice(id: invoiceId)
-            if detail == nil { loadError = nil }
+            guard let fresh = try await EusoTripAPI.shared.invoices.getInvoice(id: invoiceId),
+                  fresh.header.id == invoiceId else {
+                detail = nil
+                loadError = "Invoice unavailable. Refresh the register."
+                return
+            }
+            detail = fresh
         } catch {
-            loadError = (error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription
+            detail = nil
+            showPayment = false
+            loadError = "Could not load the invoice. Try again."
         }
     }
 
+    // W1FB08t · Issue not confirmed: a send whose answer never arrived pauses Issue until a
+    // fresh read shows the invoice's real status.
+    private var unconfirmedSentAt: Date? { issueLog.pending[invoiceId] }
+    @State private var checkedAt: Date? = nil
+    @State private var checkedRequest: Date? = nil
+
+    private var mayIssue: Bool {
+        InvoiceIssuePolicy.allowed(permitted: permitted, expected: invoiceId,
+            actual: detail?.header.id, status: detail?.header.status,
+            busy: loading || sending || issueLog.running.contains(invoiceId),
+            failed: loadError != nil, pending: unconfirmedSentAt, checked: checkedRequest)
+    }
+
     private func send(_ id: Int) async {
+        guard id == invoiceId, mayIssue,
+              issueLog.running.insert(id).inserted else { return }
         sending = true
         actionError = nil
-        defer { sending = false }
+        checkedAt = nil
+        checkedRequest = nil
+        issueLog.pending[id] = Date()
+        defer { sending = false; issueLog.running.remove(id) }
         do {
-            let res = try await EusoTripAPI.shared.invoices.sendInvoice(id: id)
-            if res.storageDegraded {
-                actionError = "Sent — but the PDF couldn't be stored (storage offline). Status advanced to \(res.status)."
-            }
-            await load()
-            onChanged()
+            let receipt = try await EusoTripAPI.shared.invoices.sendInvoice(id: id)
+            guard receipt.id == id, receipt.sent, !receipt.storageDegraded else { return }
+            await checkIssue()
         } catch {
-            actionError = (error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription
+            await load()
+            actionError = "Check the invoice status before you try again."
+        }
+    }
+
+    private func checkIssue() async {
+        guard !loading else { return }
+        checkedAt = nil
+        checkedRequest = nil
+        await load()
+        guard loadError == nil, let h = detail?.header, h.id == invoiceId else {
+            actionError = "Could not check the invoice. Try again."
+            return
+        }
+        actionError = nil
+        checkedAt = Date()
+        checkedRequest = unconfirmedSentAt
+        if InvoiceIssuePolicy.issued(h.status) { onChanged() }
+    }
+
+    @ViewBuilder private func issueNotConfirmed(_ h: InvoicesAPI.InvoiceRow) -> some View {
+        if let sent = unconfirmedSentAt, !sending {
+            let stillDraft = h.status.lowercased() == "draft"
+            let confirmed = checkedRequest == sent && InvoiceIssuePolicy.issued(h.status)
+            VStack(alignment: .leading, spacing: 10) {
+                Text(confirmed ? "ISSUE CONFIRMED" : "ISSUE NOT CONFIRMED")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(1)
+                    .foregroundStyle(confirmed ? Brand.success : Brand.warning)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("REQUEST").font(.system(size: 10, design: .monospaced)).tracking(0.8).foregroundStyle(palette.textSecondary).frame(width: 90, alignment: .leading)
+                    Text("\(sent.formatted(date: .omitted, time: .shortened))").font(.system(size: 15, weight: .medium)).foregroundStyle(Brand.warning)
+                }
+                if let c = checkedAt {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("CHECKED").font(.system(size: 10, design: .monospaced)).tracking(0.8).foregroundStyle(palette.textSecondary).frame(width: 90, alignment: .leading)
+                        Text("\(c.formatted(date: .omitted, time: .shortened)) · \(stillDraft ? "not issued" : h.status.capitalized)")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                }
+                Text(confirmed ? "The invoice was issued." : checkedAt == nil ? "Check the invoice status before you try again."
+                     : stillDraft ? "The invoice is still a draft." : "Check the invoice status in the register.")
+                    .font(.system(size: 15)).foregroundStyle(palette.textPrimary).fixedSize(horizontal: false, vertical: true)
+                Button { Task { await checkIssue() } } label: {
+                    Text("CHECK THE RESULT").font(.system(size: 13, weight: .semibold, design: .monospaced)).tracking(1.4)
+                        .foregroundStyle(palette.textPrimary).frame(maxWidth: .infinity, minHeight: 48)
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(LinearGradient.primary, lineWidth: 1.5))
+                }.buttonStyle(.plain).disabled(loading || issueLog.running.contains(invoiceId))
+                if confirmed {
+                    Button { issueLog.pending[invoiceId] = nil; checkedAt = nil } label: {
+                        Text("DONE").font(.system(size: 13, weight: .semibold, design: .monospaced)).tracking(1.4)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.borderSoft))
+                    }.buttonStyle(.plain)
+                }
+            }
+            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(LinearGradient.primary, lineWidth: 1).opacity(0.7))
         }
     }
 
     private func recordPayment() async {
-        guard let v = Double(paymentAmount.trimmingCharacters(in: .whitespaces)), v > 0 else { return }
+        guard !submitting, amountIsValid, let previous = detail?.header.amountPaid,
+              let v = Double(paymentAmount.trimmingCharacters(in: .whitespaces)) else { return }
         submitting = true
         actionError = nil
         defer { submitting = false }
@@ -700,6 +876,7 @@ struct ShipperInvoiceDetailBody: View {
             _ = try await EusoTripAPI.shared.invoices.recordPayment(
                 id: invoiceId,
                 amount: v,
+                expectedAmountPaid: previous,
                 method: paymentMethod,
                 reference: paymentReference.isEmpty ? nil : paymentReference
             )
@@ -707,7 +884,7 @@ struct ShipperInvoiceDetailBody: View {
             await load()
             onChanged()
         } catch {
-            actionError = (error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription
+            actionError = "Check the payment record before you try again."
         }
     }
 
@@ -796,7 +973,7 @@ struct ShipperInvoiceCreateBody: View {
     private var sourceCard: some View {
         LifecycleCard {
             LifecycleSection(label: "BILL FOR (OPTIONAL)", icon: "shippingbox")
-            Text("Pick a delivered load to auto-fill the customer and freight charge, or skip and add line items manually.")
+            Text("Select a delivered load to fill in the customer and freight charge, or add line items manually.")
                 .font(EType.caption).foregroundStyle(palette.textTertiary)
             if loadsLoading {
                 ForEach(0..<2, id: \.self) { _ in
@@ -820,7 +997,7 @@ struct ShipperInvoiceCreateBody: View {
                             }
                             Spacer()
                             if selectedLoad?.id == l.id {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(LinearGradient.diagonal)
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(LinearGradient.primary)
                             } else {
                                 Image(systemName: "circle").foregroundStyle(palette.textTertiary)
                             }
@@ -838,8 +1015,8 @@ struct ShipperInvoiceCreateBody: View {
             LifecycleSection(label: "LINE ITEMS", icon: "list.bullet.rectangle")
             if lineItems.isEmpty {
                 Text(selectedLoad == nil
-                     ? "Add at least one line item, or pick a load above (the server derives the freight charge)."
-                     : "Freight charge will be derived from the selected load. Add extra line items below if needed.")
+                     ? "Add at least one line item, or select a load above to include its freight charge."
+                     : "The freight charge comes from the selected load. Add other line items below if needed.")
                     .font(EType.caption).foregroundStyle(palette.textTertiary)
             } else {
                 ForEach(lineItems) { li in
@@ -879,7 +1056,7 @@ struct ShipperInvoiceCreateBody: View {
                 .background(palette.bgCardSoft).clipShape(RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("QTY").font(.system(size: 9, weight: .heavy)).foregroundStyle(palette.textTertiary)
+                    Text("QTY").font(.system(size: 11, weight: .bold)).foregroundStyle(palette.textTertiary)
                     TextField("1", text: $newQty)
                         .keyboardType(.decimalPad)
                         .font(EType.body).foregroundStyle(palette.textPrimary)
@@ -887,7 +1064,7 @@ struct ShipperInvoiceCreateBody: View {
                         .background(palette.bgCardSoft).clipShape(RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("RATE").font(.system(size: 9, weight: .heavy)).foregroundStyle(palette.textTertiary)
+                    Text("RATE").font(.system(size: 11, weight: .bold)).foregroundStyle(palette.textTertiary)
                     TextField("0.00", text: $newRate)
                         .keyboardType(.decimalPad)
                         .font(EType.body).foregroundStyle(palette.textPrimary)
@@ -900,9 +1077,9 @@ struct ShipperInvoiceCreateBody: View {
             }.tint(Brand.blue)
             Button { addLine() } label: {
                 Text("Add line")
-                    .font(.system(size: 13, weight: .heavy)).foregroundStyle(LinearGradient.diagonal)
+                    .font(.system(size: 13, weight: .heavy)).foregroundStyle(LinearGradient.primary)
                     .frame(maxWidth: .infinity).padding(.vertical, 11)
-                    .overlay(Capsule().strokeBorder(LinearGradient.diagonal, lineWidth: 1.5))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(LinearGradient.primary, lineWidth: 1.5))
             }.buttonStyle(.plain).disabled(!newLineValid).opacity(newLineValid ? 1 : 0.5)
         }
     }
@@ -919,9 +1096,9 @@ struct ShipperInvoiceCreateBody: View {
                                 .foregroundStyle(terms == t.0 ? .white : palette.textPrimary)
                                 .padding(.horizontal, 12).padding(.vertical, 6)
                                 .background(terms == t.0
-                                            ? AnyShapeStyle(LinearGradient.diagonal)
+                                            ? AnyShapeStyle(LinearGradient.primary)
                                             : AnyShapeStyle(palette.tintNeutral))
-                                .clipShape(Capsule())
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }.buttonStyle(.plain)
                     }
                 }
@@ -949,9 +1126,7 @@ struct ShipperInvoiceCreateBody: View {
                 .background(palette.bgCardSoft).clipShape(RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
             Toggle(isOn: $sendNow) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Send immediately").font(EType.body).foregroundStyle(palette.textPrimary)
-                    Text("Generates the PDF and advances draft → sent.")
-                        .font(.system(size: 10)).foregroundStyle(palette.textTertiary)
+                    Text("Issue invoice now").font(EType.body).foregroundStyle(palette.textPrimary)
                 }
             }.tint(Brand.blue)
         }
@@ -960,13 +1135,13 @@ struct ShipperInvoiceCreateBody: View {
     private var submitButton: some View {
         Button { Task { await submit() } } label: {
             HStack(spacing: 6) {
-                if submitting { ProgressView().tint(.white) }
+                if submitting { ProgressView().tint(palette.textPrimary) }
                 Image(systemName: sendNow ? "paperplane.fill" : "doc.badge.plus")
-                Text(submitting ? "Creating…" : (sendNow ? "Create & send" : "Create draft"))
+                Text(submitting ? "Creating…" : (sendNow ? "Create and issue" : "Create draft"))
             }
-            .font(.system(size: 15, weight: .heavy)).foregroundStyle(.white)
+            .font(.system(size: 15, weight: .heavy)).foregroundStyle(Color.primary)
             .frame(maxWidth: .infinity).padding(.vertical, 15)
-            .background(LinearGradient.diagonal).clipShape(Capsule())
+            .modifier(EusoOutlinedCTA(cornerRadius: 12))
             .opacity((submitting || !canSubmit) ? 0.6 : 1)
         }.buttonStyle(.plain).disabled(submitting || !canSubmit)
     }
@@ -981,14 +1156,12 @@ struct ShipperInvoiceCreateBody: View {
                 LifecycleRow(label: "Number", value: c.invoiceNumber)
                 LifecycleRow(label: "Status", value: c.status.uppercased())
                 LifecycleRow(label: "Total", value: usd2(c.total, allowZero: true))
-                if c.sent == true {
-                    if c.storageDegraded == true {
-                        Text("Sent — PDF storage is offline, so the document couldn't be stored. Status still advanced.")
-                            .font(EType.caption).foregroundStyle(Brand.warning)
-                    } else {
-                        Text("Sent — PDF generated.")
-                            .font(EType.caption).foregroundStyle(palette.textSecondary)
-                    }
+                if c.storageDegraded == true {
+                    Text("Invoice PDF unavailable. Open the invoice to check its status.")
+                        .font(EType.caption).foregroundStyle(Brand.warning)
+                } else if c.sent == true {
+                    Text("Invoice issued.")
+                        .font(EType.caption).foregroundStyle(palette.textSecondary)
                 }
             }
             Text("Tap back to return to the ledger.")
@@ -1037,15 +1210,10 @@ struct ShipperInvoiceCreateBody: View {
         loadsError = nil
         defer { loadsLoading = false }
         do {
-            // Delivered loads are the canonical billable source; fall back
-            // to all loads if the status filter returns nothing.
-            var fetched = try await EusoTripAPI.shared.shipper.getMyLoads(status: "delivered", limit: 30)
-            if fetched.isEmpty {
-                fetched = try await EusoTripAPI.shared.shipper.getMyLoads(limit: 30)
-            }
+            let fetched = try await EusoTripAPI.shared.shipper.getMyLoads(status: "delivered", limit: 30)
             loads = fetched
         } catch {
-            loadsError = (error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription
+            loadsError = "Could not load delivered loads. Try again."
         }
     }
 
@@ -1073,7 +1241,7 @@ struct ShipperInvoiceCreateBody: View {
             created = res
             onCreated()
         } catch {
-            submitError = (error as? EusoTripAPIError)?.errorDescription ?? error.localizedDescription
+            submitError = "Could not confirm creation. Check the invoice register before you try again."
         }
     }
 }
@@ -1089,4 +1257,146 @@ struct ShipperInvoiceCreateBody: View {
     ShipperInvoicesScreen(theme: Theme.light)
         .environmentObject(EusoTripSession())
         .preferredColorScheme(.light)
+}
+
+private func invoiceCurrency(_ raw: String?) -> String {
+    let code = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+    return code.count == 3 && code.allSatisfy({ $0.isASCII && $0.isLetter }) ? code : "Currency unavailable"
+}
+
+final class InvoiceIssueLog: ObservableObject {
+    @Published var pending: [Int: Date] = [:]
+    @Published var running: Set<Int> = []
+}
+
+private final class NetworkReachabilityProbe: ObservableObject {
+    @Published var isOnline = true
+    private let monitor = NWPathMonitor()
+    init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async { self?.isOnline = path.status == .satisfied }
+        }
+        monitor.start(queue: DispatchQueue(label: "invoice.network"))
+    }
+    deinit { monitor.cancel() }
+}
+
+private enum EusoControlFace {
+    static let dark = LinearGradient(
+        stops: [
+            .init(color: Color(hex: 0x182040), location: 0),
+            .init(color: Color(hex: 0x131628), location: 0.45),
+            .init(color: Color(hex: 0x131628), location: 0.7),
+            .init(color: Color(hex: 0x2A1838), location: 1)
+        ],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
+}
+
+private struct EusoOutlinedCTA: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    var cornerRadius: CGFloat = 12
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(shape.fill(scheme == .dark ? AnyShapeStyle(EusoControlFace.dark) : AnyShapeStyle(Color.white)))
+            .overlay(shape.strokeBorder(LinearGradient.primary, lineWidth: 1.5))
+            .clipShape(shape)
+    }
+}
+
+private struct HomePanelMaterial: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        let dark = scheme == .dark
+        let blue = Color(hex: dark ? 0x4F7DFF : 0x6E9BFF)
+        let pink = Color(hex: dark ? 0xE257F0 : 0xE48CF2)
+        let colors = [blue, Color(hex: dark ? 0x9B5CFF : 0xA98BFF), pink]
+        let crown = LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
+        let outline = RoundedRectangle(cornerRadius: cornerRadius)
+        content
+            .background {
+                if dark {
+                    ZStack {
+                        LinearGradient(colors: [Color(hex: 0x141729), Color(hex: 0x1E1830)],
+                                       startPoint: .topLeading, endPoint: UnitPoint(x: 1, y: 0.2))
+                        EllipticalGradient(colors: [blue.opacity(0.16), .clear], center: UnitPoint(x: 0.05, y: 0.1), endRadiusFraction: 0.7)
+                        EllipticalGradient(colors: [pink.opacity(0.14), .clear], center: UnitPoint(x: 0.95, y: 0.9), endRadiusFraction: 0.7)
+                    }.clipShape(outline)
+                } else {
+                    outline.fill(Color.white)
+                }
+            }
+            .overlay(outline.strokeBorder(LinearGradient(colors: colors, startPoint: .topLeading,
+                            endPoint: UnitPoint(x: 1, y: 0.35)).opacity(0.9), lineWidth: 1.25))
+            .overlay(outline.strokeBorder(crown, lineWidth: 2.6).mask {
+                VStack(spacing: 0) {
+                    Rectangle().frame(height: 36)
+                    Spacer(minLength: 0)
+                    Rectangle().frame(height: 36)
+                }
+            })
+            .overlay(alignment: .top) {
+                Rectangle().fill(.white.opacity(dark ? 0.08 : 0.7)).frame(height: 1)
+                    .padding(.horizontal, 22).padding(.top, 2.6)
+            }
+            .background(alignment: .bottom) {
+                if dark {
+                    Capsule().fill(Color(hex: 0x6D3BFF).opacity(0.26))
+                        .frame(height: 36).padding(.horizontal, 18).offset(y: 12).blur(radius: 16)
+                }
+            }
+    }
+}
+
+private struct StatusBoxMaterial: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    let color: Color
+    var cornerRadius: CGFloat = 18
+
+    func body(content: Content) -> some View {
+        let outline = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(outline.fill(scheme == .dark ? Color(hex: 0x141729) : Color.white))
+            .overlay(outline.strokeBorder(color.opacity(0.85), lineWidth: 1.1))
+            .overlay(outline.strokeBorder(color, lineWidth: 2.6).mask {
+                VStack(spacing: 0) {
+                    Rectangle().frame(height: 30)
+                    Spacer(minLength: 0)
+                    Rectangle().frame(height: 30)
+                }
+            })
+    }
+}
+
+private enum InvoiceIssuePolicy {
+    static func allowed(permitted: Bool, expected: Int, actual: Int?, status: String?,
+                        busy: Bool, failed: Bool, pending: Date?, checked: Date?) -> Bool {
+        permitted && expected > 0 && actual == expected && status?.lowercased() == "draft"
+            && !busy && !failed && (pending == nil || pending == checked)
+    }
+
+    static func issued(_ status: String) -> Bool {
+        ["sent", "partial", "overdue", "paid"].contains(status.lowercased())
+    }
+}
+
+private struct InvoiceRegisterPages {
+    private(set) var rows = [InvoicesAPI.InvoiceRow]()
+    private var seen = Set<Int>()
+    private var expected: Int?
+
+    mutating func append(_ page: [InvoicesAPI.InvoiceRow], total: Int) throws -> Bool {
+        guard expected == nil || expected == total,
+              rows.count + page.count <= total,
+              !page.isEmpty || rows.count == total,
+              page.allSatisfy({ seen.insert($0.id).inserted }) else {
+            throw EusoTripAPIError.empty
+        }
+        expected = total
+        rows.append(contentsOf: page)
+        return rows.count == total
+    }
 }
