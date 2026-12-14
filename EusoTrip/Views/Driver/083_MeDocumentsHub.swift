@@ -149,6 +149,24 @@ private enum HubCategory: String, CaseIterable, Identifiable {
 
 // MARK: - Screen root
 
+private enum DriverDocumentReview: String {
+    case rejected = "REJECTED"
+    case expired = "EXPIRED"
+    case verified = "VERIFIED"
+    case pending = "PENDING REVIEW"
+    case unavailable = "REVIEW STATUS UNAVAILABLE"
+
+    static func resolve(record: String, review: String?, expired: Bool) -> Self {
+        let decision = review?.uppercased()
+        let state = record.lowercased()
+        if decision == "REJECTED" || state == "rejected" { return .rejected }
+        if expired || state == "expired" || decision == "EXPIRED" { return .expired }
+        if decision == "VERIFIED" { return .verified }
+        if decision == "PENDING_REVIEW" { return .pending }
+        return .unavailable
+    }
+}
+
 struct MeDocumentsHub: View {
     @EnvironmentObject private var session: EusoTripSession
 
@@ -445,24 +463,38 @@ private struct DriverDocumentList: View {
 
     private func docRowContent(_ d: DocumentManagementAPI.Document) -> some View {
         let mutating = docs.mutatingId == d.id
-        return HStack(alignment: .top, spacing: Space.s3) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(d.name)
-                    .font(EType.bodyStrong)
-                    .foregroundStyle(palette.textPrimary)
-                    .lineLimit(2)
-                if let uploaded = shortDate(d.uploadedAt) {
-                    Text("Uploaded \(uploaded)")
-                        .font(EType.caption)
-                        .foregroundStyle(palette.textTertiary)
+        let tag = DriverDocumentReview.resolve(
+            record: d.status, review: d.reviewStatus,
+            expired: expiring.state.value?.expired.contains(where: { $0.id == d.id }) == true
+        )
+        let tint: Color
+        switch tag {
+        case .rejected, .expired: tint = Brand.danger
+        case .verified: tint = Brand.success
+        case .pending: tint = Brand.blue
+        case .unavailable: tint = palette.textSecondary
+        }
+        let title = Text(d.name).font(.system(size: 17, weight: .semibold)).foregroundStyle(palette.textPrimary)
+        let label = Text(tag.rawValue).font(EType.mono(.micro)).tracking(0.8).foregroundStyle(tint)
+        return HStack(alignment: .center, spacing: Space.s3) {
+            VStack(alignment: .leading, spacing: 3) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline) {
+                        title.fixedSize()
+                        Spacer(minLength: 8)
+                        label.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        title.fixedSize(horizontal: false, vertical: true)
+                        label.fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                if let exp = shortDate(d.expiresAt) {
-                    Text("Expires \(exp)")
-                        .font(EType.caption)
-                        .foregroundStyle(expiresTint(d))
-                }
+                Text([d.type.replacingOccurrences(of: "_", with: " "), shortDate(d.uploadedAt).map { "Uploaded \($0)" }].compactMap { $0 }.joined(separator: " · "))
+                    .font(EType.mono(.caption)).foregroundStyle(palette.textSecondary)
+                Text(shortDate(d.expiresAt).map { "Expires \($0)" } ?? "Expiry not recorded")
+                    .font(EType.mono(.caption)).foregroundStyle(d.expiresAt == nil ? palette.textSecondary : expiresTint(d))
             }
-            Spacer(minLength: Space.s2)
+            .frame(maxWidth: .infinity, alignment: .leading)
             if mutating || opening == d.id {
                 ProgressView().progressViewStyle(.circular).controlSize(.small)
             } else {

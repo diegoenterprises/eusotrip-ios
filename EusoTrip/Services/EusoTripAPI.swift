@@ -9773,6 +9773,8 @@ struct DocumentManagementAPI {
         /// "operating_authority", "other". See
         /// `documentManagement.ts:51-58` for the full list.
         let type: String
+        /// The upload review is separate from storage and scanner status.
+        let reviewStatus: String?
         let status: String
         /// Convenience bucket the backend computes with
         /// `getCategoryForType(type)`. Useful for grouping when the raw
