@@ -45,6 +45,7 @@
 //
 
 import SwiftUI
+import QuickLook
 import UniformTypeIdentifiers
 
 // MARK: - Hub categories (local, independent of 072)
@@ -149,6 +150,20 @@ private enum HubCategory: String, CaseIterable, Identifiable {
 // MARK: - Screen root
 
 struct MeDocumentsHub: View {
+    @EnvironmentObject private var session: EusoTripSession
+
+    var body: some View {
+        DriverDocumentList()
+            .id([session.user?.id, session.user?.companyId, session.user?.role])
+    }
+
+}
+
+private struct DriverDocumentList: View {
+    @State private var opening: String?
+    @State private var preview: URL?
+    @State private var openError: String?
+
     @Environment(\.palette) var palette
     @EnvironmentObject private var session: EusoTripSession
     @StateObject private var docs = DocumentsHubStore()
@@ -210,6 +225,19 @@ struct MeDocumentsHub: View {
             .padding(.horizontal, Space.s4)
             .padding(.top, Space.s4)
             .padding(.bottom, Space.s8)
+        }
+        .quickLookPreview($preview)
+        .onChange(of: preview) { old, new in
+            if let old, old != new { try? FileManager.default.removeItem(at: old) }
+        }
+        .onDisappear {
+            opening = nil
+            if let preview { try? FileManager.default.removeItem(at: preview) }
+            preview = nil
+        }
+        .task(id: opening) {
+            guard let id = opening else { return }
+            await openDocument(id)
         }
         .task { await reload() }
         .refreshable { await reload() }
@@ -404,7 +432,14 @@ struct MeDocumentsHub: View {
                 Task { _ = await docs.archive(documentId: d.id) }
             }
         ) {
-            docRowContent(d)
+            VStack(alignment: .leading, spacing: Space.s2) {
+                docRowContent(d)
+                if openError == d.id {
+                    Text("The file did not open. Check your access. Select Open to try again.")
+                        .font(EType.caption)
+                        .foregroundStyle(palette.textSecondary)
+                }
+            }
         }
     }
 
@@ -428,15 +463,17 @@ struct MeDocumentsHub: View {
                 }
             }
             Spacer(minLength: Space.s2)
-            if mutating {
+            if mutating || opening == d.id {
                 ProgressView().progressViewStyle(.circular).controlSize(.small)
             } else {
                 Menu {
-                    if let url = resolveDownloadURL(d.url) {
-                        Link(destination: url) {
-                            Label("Open", systemImage: "arrow.down.doc")
-                        }
+                    Button {
+                        openError = nil
+                        opening = d.id
+                    } label: {
+                        Label("Open", systemImage: "arrow.down.doc")
                     }
+                    .disabled(opening != nil)
                     Button {
                         action = .share(d)
                     } label: {
@@ -675,13 +712,52 @@ struct MeDocumentsHub: View {
         return iso
     }
 
-    private func resolveDownloadURL(_ raw: String?) -> URL? {
-        guard let raw, !raw.isEmpty else { return nil }
-        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
-            return URL(string: raw)
+    @MainActor
+    private func openDocument(_ id: String) async {
+        defer { if opening == id && !Task.isCancelled { opening = nil } }
+        let api = EusoTripAPI.shared
+        do {
+            guard let owner = session.user?.id, !owner.isEmpty,
+                  let url = DriverDocumentFile.endpoint(api.baseURL, id: id)
+            else { throw URLError(.badURL) }
+            let (data, response) = try await api.fetchAuthenticatedData(url)
+            guard !Task.isCancelled, opening == id, session.user?.id == owner else { return }
+            let ext = try DriverDocumentFile.fileExtension(response, requested: url, data: data)
+            let file = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+            try data.write(to: file, options: [.atomic, .completeFileProtection])
+            guard QLPreviewController.canPreview(file as NSURL) else {
+                try? FileManager.default.removeItem(at: file)
+                throw URLError(.cannotDecodeContentData)
+            }
+            preview = file
+        } catch {
+            if !Task.isCancelled && opening == id { openError = id }
         }
-        guard let base = EusoTripAPI.shared.baseURL else { return nil }
-        return URL(string: raw, relativeTo: base)?.absoluteURL
+    }
+}
+
+// MARK: - Driver document file contract
+enum DriverDocumentFile {
+    static func endpoint(_ base: URL?, id: String) -> URL? {
+        guard let base, base.scheme == "https", base.host != nil,
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
+              let number = Int(id), number > 0, number <= 9_007_199_254_740_991, String(number) == id else { return nil }
+        return base.appendingPathComponent("api/documents/\(id)/file")
+    }
+
+    static func fileExtension(_ response: HTTPURLResponse, requested: URL, data: Data) throws -> String {
+        let types = ["application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png",
+                     "image/gif": "gif", "image/webp": "webp", "image/heic": "heic",
+                     "image/heif": "heif", "image/tiff": "tiff", "text/plain": "txt",
+                     "text/csv": "csv", "application/msword": "doc", "application/vnd.ms-excel": "xls",
+                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx"]
+        guard response.url == requested, response.statusCode == 200, !data.isEmpty,
+              response.expectedContentLength < 0 || response.expectedContentLength == data.count,
+              let mime = response.mimeType, let ext = types[mime]
+        else { throw URLError(.cannotDecodeContentData) }
+        return ext
     }
 }
 
@@ -689,7 +765,7 @@ struct MeDocumentsHub: View {
 
 private struct ShareSheetContent: View {
     let doc: DocumentManagementAPI.Document
-    @Binding var action: MeDocumentsHub.HubAction?
+    @Binding var action: DriverDocumentList.HubAction?
     @ObservedObject var store: DocumentsHubStore
     @Environment(\.palette) var palette
 
@@ -785,7 +861,7 @@ private struct ShareSheetContent: View {
 
 private struct ESignSheetContent: View {
     let doc: DocumentManagementAPI.Document
-    @Binding var action: MeDocumentsHub.HubAction?
+    @Binding var action: DriverDocumentList.HubAction?
     @ObservedObject var store: DocumentsHubStore
     @Environment(\.palette) var palette
 
@@ -871,7 +947,7 @@ private struct ESignSheetContent: View {
 
 private struct ArchiveSheetContent: View {
     let doc: DocumentManagementAPI.Document
-    @Binding var action: MeDocumentsHub.HubAction?
+    @Binding var action: DriverDocumentList.HubAction?
     @ObservedObject var store: DocumentsHubStore
     @Environment(\.palette) var palette
 
