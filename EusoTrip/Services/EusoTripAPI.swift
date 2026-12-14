@@ -9754,6 +9754,18 @@ struct DocumentManagementAPI {
     /// Swift `Decodable` silently ignores unknown JSON keys, so adding
     /// extra server-side fields later is non-breaking for the app.
     struct Document: Decodable, Identifiable, Equatable {
+        struct ExtractionSummary: Decodable, Equatable {
+            let status: String
+            let classifiedType: String?
+            let classificationConfidence: Double?
+            let fieldConfidence: Double?
+            let fieldsExtracted: Int
+            let grounded: Bool
+            let requiresHumanConfirmation: Bool
+            let confirmedAt: String?
+        }
+
+        let extraction: ExtractionSummary?
         let id: String
         let name: String
         /// Backend `documentTypeSchema` enum value — e.g. "medical_card",
@@ -9919,6 +9931,15 @@ struct DocumentManagementAPI {
     }
 
     struct ClassifyDocumentResponse: Decodable, Equatable {
+        let documentId: String
+        let status: String
+        func confirmedType(for id: String) -> String? {
+            guard documentId == id, success, status == "read",
+                  let value = classification?.type, !value.isEmpty, value != "unknown",
+                  let confidence = classification?.confidence, confidence > 0, confidence <= 1 else { return nil }
+            return value.replacingOccurrences(of: "_", with: " ")
+        }
+
         let success: Bool
         let classification: ClassificationResult?
         let error: String?
