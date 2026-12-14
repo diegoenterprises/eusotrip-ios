@@ -22,6 +22,8 @@ import UIKit
 
 // MARK: - Errors
 
+struct LaneWatchRecordMissing: Error {}
+
 enum EusoTripAPIError: Error, LocalizedError {
     case notConfigured
     case badURL
@@ -1808,6 +1810,20 @@ final class EusoTripAPI: ObservableObject {
                 throw EusoTripAPIError.forbidden(
                     EusoTripAPIError.humanize(inner.message ?? "You do not have access to this action.")
                 )
+            }
+            // Bare HTTP 404 responses can also mean a missing deployment.
+            if let path = req.url?.lastPathComponent,
+               ["marketPricing.getLaneWatchStatus", "marketPricing.stopWatchingLane"].contains(path),
+               inner.data?.path == path, code == "NOT_FOUND", httpStatus == 404,
+               inner.message == "We cannot find this watch. Check again." {
+                throw LaneWatchRecordMissing()
+            }
+            // A confirmed lane rejection permits a fresh selection. A lost reply does not.
+            if let path = req.url?.lastPathComponent,
+               ["marketPricing.watchLane", "marketPricing.stopWatchingLane"].contains(path),
+               inner.data?.path == path,
+               ["BAD_REQUEST": 400, "CONFLICT": 409][code] == httpStatus {
+                throw EusoTripAPIError.httpStatus(httpStatus, inner.message ?? "")
             }
             throw EusoTripAPIError.trpcError(
                 EusoTripAPIError.humanize(inner.message ?? "Request failed")
@@ -8056,31 +8072,90 @@ struct GamificationAPI {
 
     /// Canonical response shape — three buckets as the backend returns them.
     struct MissionsResponse: Decodable {
-        let active: [Mission]
-        let completed: [Mission]
-        let available: [Mission]
+        let active, completed, available: [Mission]
+        let countryKnown, countryCounted: Bool?
     }
 
     struct GetMissionsInput: Encodable {
         let type: String?
         let category: String?
+        var expectedUserId: Int? = nil
     }
 
-    /// `gamification.getMissions` — query with optional `type` /
-    /// `category` filters that mirror the server zod input. Omit both to
-    /// ask for every mission the role can run.
-    func getMissions(type: String? = nil, category: String? = nil) async throws -> MissionsResponse {
+    func getMissions(type: String? = nil, category: String? = nil, expectedUserId: Int? = nil) async throws -> MissionsResponse {
         try await api.query(
             "gamification.getMissions",
-            input: GetMissionsInput(type: type, category: category)
+            input: GetMissionsInput(type: type, category: category, expectedUserId: expectedUserId)
         )
     }
-
-    // MARK: Mutations
 
     struct MissionActionResult: Decodable {
         let success: Bool
         let message: String?
+        let xpRecorded: Int?
+    }
+
+    enum MissionChange: String, Encodable {
+        case start, claim, cancel
+        var endpoint: String {
+            switch self {
+            case .start: return "gamification.startMission"
+            case .claim: return "gamification.claimMissionReward"
+            case .cancel: return "gamification.cancelMission"
+            }
+        }
+    }
+
+    struct MissionCommand: Encodable {
+        let expectedUserId: Int
+        let missionId: Int
+        let requestKey: String
+        let action: MissionChange
+        enum CodingKeys: String, CodingKey { case expectedUserId, missionId, requestKey }
+
+        init?(_ action: MissionChange, owner: Int, id: Int, completion: String?) {
+            guard owner > 0, id > 0 || (id < 0 && action == .start) else { return nil }
+            self.action = action
+            expectedUserId = owner
+            missionId = id
+            if action == .claim {
+                guard let stamp = completion, !stamp.isEmpty, stamp.utf8.count <= 64,
+                      stamp == stamp.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+                requestKey = "ios-claim-\(id)-\(stamp)"
+            } else {
+                requestKey = "ios-\(action.rawValue)-\(UUID().uuidString)"
+            }
+        }
+    }
+
+    struct MissionReceipt: Decodable {
+        let success: Bool?
+        let outcome, action, requestKey, receiptId, message: String?
+        let requestedMissionId, xpRecorded: Int?
+
+        func confirmed(_ command: MissionCommand, lookup: Bool = false) -> MissionActionResult? {
+            guard lookup ? (outcome == "recorded" && success != false) : (success == true && outcome == nil),
+                  action == command.action.rawValue, requestKey == command.requestKey,
+                  requestedMissionId == command.missionId,
+                  receiptId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+                  (xpRecorded ?? 0) >= 0 else { return nil }
+            return .init(success: true, message: nil, xpRecorded: command.action == .claim ? xpRecorded : nil)
+        }
+    }
+
+    func changeMission(_ command: MissionCommand) async throws -> MissionActionResult {
+        if let receipt: MissionReceipt = try? await api.mutation(command.action.endpoint, input: command) {
+            if let result = receipt.confirmed(command) { return result }
+            if receipt.success == false {
+                return .init(success: false, message: receipt.message ?? "Check the mission status.", xpRecorded: nil)
+            }
+        }
+        // A lost response does not authorize another write. Look up the same request.
+        struct Lookup: Encodable { let expectedUserId: Int; let requestKey: String }
+        let lookup = Lookup(expectedUserId: command.expectedUserId, requestKey: command.requestKey)
+        let saved: MissionReceipt = try await api.query("gamification.checkMissionRequest", input: lookup)
+        return saved.confirmed(command, lookup: true)
+            ?? .init(success: false, message: "Change not confirmed. Check Missions before you retry.", xpRecorded: nil)
     }
 
     struct MissionIdInput: Encodable { let missionId: Int }
@@ -8092,29 +8167,6 @@ struct GamificationAPI {
     func startMission(missionId: Int) async throws -> MissionActionResult {
         try await api.mutation(
             "gamification.startMission",
-            input: MissionIdInput(missionId: missionId)
-        )
-    }
-
-    /// `gamification.claimMissionReward` — moves a `completed` mission to
-    /// `claimed` and credits `xpReward` onto the driver's gamification
-    /// profile. Returns `success: false` with a message when the mission
-    /// has not yet reached 100% progress or was already claimed.
-    func claimMissionReward(missionId: Int) async throws -> MissionActionResult {
-        try await api.mutation(
-            "gamification.claimMissionReward",
-            input: MissionIdInput(missionId: missionId)
-        )
-    }
-
-    /// `gamification.cancelMission` — abandons an active (`in_progress` /
-    /// `not_started`) mission so the driver can start a new one. Returns
-    /// `success: false` with a message when the mission isn't in the
-    /// caller's active set or is already completed / claimed / cancelled
-    /// (gamification.ts:1033). Mirrors the start/claim shape exactly.
-    func cancelMission(missionId: Int) async throws -> MissionActionResult {
-        try await api.mutation(
-            "gamification.cancelMission",
             input: MissionIdInput(missionId: missionId)
         )
     }
@@ -8214,6 +8266,11 @@ struct GamificationAPI {
         let memberSince: String?
         let currentMiles: Double?
         let totalMilesEarned: Double?
+        var levelProgress: (earned: Int, target: Int, fraction: Double)? {
+            guard let earned = currentXp, earned >= 0,
+                  let target = xpToNextLevel, target > 0 else { return nil }
+            return (earned, target, min(1, Double(earned) / Double(target)))
+        }
     }
 
     struct GetProfileInput: Encodable { let userId: String? }
@@ -9697,6 +9754,18 @@ struct DocumentManagementAPI {
     /// Swift `Decodable` silently ignores unknown JSON keys, so adding
     /// extra server-side fields later is non-breaking for the app.
     struct Document: Decodable, Identifiable, Equatable {
+        struct ExtractionSummary: Decodable, Equatable {
+            let status: String
+            let classifiedType: String?
+            let classificationConfidence: Double?
+            let fieldConfidence: Double?
+            let fieldsExtracted: Int
+            let grounded: Bool
+            let requiresHumanConfirmation: Bool
+            let confirmedAt: String?
+        }
+
+        let extraction: ExtractionSummary?
         let id: String
         let name: String
         /// Backend `documentTypeSchema` enum value — e.g. "medical_card",
@@ -9704,6 +9773,8 @@ struct DocumentManagementAPI {
         /// "operating_authority", "other". See
         /// `documentManagement.ts:51-58` for the full list.
         let type: String
+        /// The upload review is separate from storage and scanner status.
+        let reviewStatus: String?
         let status: String
         /// Convenience bucket the backend computes with
         /// `getCategoryForType(type)`. Useful for grouping when the raw
@@ -9862,6 +9933,15 @@ struct DocumentManagementAPI {
     }
 
     struct ClassifyDocumentResponse: Decodable, Equatable {
+        let documentId: String
+        let status: String
+        func confirmedType(for id: String) -> String? {
+            guard documentId == id, success, status == "read",
+                  let value = classification?.type, !value.isEmpty, value != "unknown",
+                  let confidence = classification?.confidence, confidence > 0, confidence <= 1 else { return nil }
+            return value.replacingOccurrences(of: "_", with: " ")
+        }
+
         let success: Bool
         let classification: ClassificationResult?
         let error: String?
@@ -22412,6 +22492,7 @@ struct InvoicesAPI {
     /// (total − amountPaid). Money fields tolerate string-or-number.
     struct InvoiceRow: Decodable, Identifiable, Hashable {
         let id: Int
+        let canIssue: Bool
         let invoiceNumber: String
         let shipperCompanyId: Int?
         let customerName: String?
@@ -22435,13 +22516,15 @@ struct InvoicesAPI {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: DynamicKey.self)
             func k(_ s: String) -> DynamicKey { DynamicKey(s) }
-            id              = (try? c.decode(Int.self, forKey: k("id"))) ?? 0
+            id = try c.decode(Int.self, forKey: k("id"))
+            guard id > 0 else { throw DecodingError.dataCorruptedError(forKey: k("id"), in: c, debugDescription: "Invalid invoice ID") }
+            canIssue = (try? c.decode(Bool.self, forKey: k("canIssue"))) == true
             invoiceNumber   = (try? c.decode(String.self, forKey: k("invoiceNumber"))) ?? "-"
             shipperCompanyId = try? c.decode(Int.self, forKey: k("shipperCompanyId"))
             customerName    = try? c.decode(String.self, forKey: k("customerName"))
             loadId          = try? c.decode(Int.self, forKey: k("loadId"))
             settlementId    = try? c.decode(Int.self, forKey: k("settlementId"))
-            status          = (try? c.decode(String.self, forKey: k("status"))) ?? "draft"
+            status          = (try? c.decode(String.self, forKey: k("status"))) ?? "unknown"
             subtotal        = InvoicesAPI.flexDoubleOpt(c, k("subtotal"))
             tax             = InvoicesAPI.flexDoubleOpt(c, k("tax"))
             total           = InvoicesAPI.flexDoubleOpt(c, k("total"))
@@ -22554,8 +22637,17 @@ struct InvoicesAPI {
         }
     }
 
-    /// Result of `sendInvoice`.
+    /// Exact request check. The invoice status can change after issuance.
+    struct IssueResult: Decodable {
+        let id: Int
+        let requestId: UUID
+        let status: String
+        let confirmed: Bool
+        let canRetry: Bool
+    }
+
     struct SendResult: Decodable {
+        let requestId: UUID?
         let id: Int
         let invoiceNumber: String
         let status: String
@@ -22674,14 +22766,17 @@ struct InvoicesAPI {
         )
     }
 
-    /// `invoices.sendInvoice` — generate the PDF (honest-degrades when
-    /// storage is unset) and advance draft → sent.
-    func sendInvoice(id: Int) async throws -> SendResult {
-        struct Input: Encodable { let id: Int }
-        return try await api.mutation(
-            "invoices.sendInvoice",
-            input: Input(id: id)
-        )
+    private struct IssueInput: Encodable {
+        let id: Int
+        let requestId: UUID
+    }
+
+    func getIssueResult(id: Int, requestId: UUID) async throws -> IssueResult {
+        try await api.query("invoices.getIssueResult", input: IssueInput(id: id, requestId: requestId))
+    }
+
+    func sendInvoice(id: Int, requestId: UUID) async throws -> SendResult {
+        try await api.mutation("invoices.sendInvoice", input: IssueInput(id: id, requestId: requestId))
     }
 
     /// `invoices.recordPayment` — record a partial or full payment;
@@ -22689,6 +22784,7 @@ struct InvoicesAPI {
     func recordPayment(
         id: Int,
         amount: Double,
+        expectedAmountPaid: Double,
         method: String = "ach",
         reference: String? = nil,
         paidAt: String? = nil
@@ -22696,6 +22792,7 @@ struct InvoicesAPI {
         struct Input: Encodable {
             let id: Int
             let amount: Double
+            let expectedAmountPaid: Double
             let method: String
             let reference: String?
             let paidAt: String?
@@ -22703,7 +22800,7 @@ struct InvoicesAPI {
         return try await api.mutation(
             "invoices.recordPayment",
             input: Input(
-                id: id, amount: amount, method: method,
+                id: id, amount: amount, expectedAmountPaid: expectedAmountPaid, method: method,
                 reference: reference, paidAt: paidAt
             )
         )

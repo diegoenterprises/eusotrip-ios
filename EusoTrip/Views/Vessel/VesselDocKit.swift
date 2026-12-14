@@ -166,9 +166,9 @@ struct VesselDocCTAPair: View {
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, minHeight: 48)
-                .background(
+                .background {
                     LinearGradient.primary.opacity(primaryDisabled ? 0.55 : 1.0)
-                )
+                }
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)

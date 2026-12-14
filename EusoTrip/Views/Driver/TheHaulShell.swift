@@ -18,15 +18,11 @@
 
 import SwiftUI
 
-/// Honest payload for the mission-claim Recognition reveal — the mission
-/// name + the exact Miles the server credits (Mission.xpReward). Carries NO
-/// fabricated balance / level / badge / rolled cosmetic crate (none of those
-/// come back through the claim response; the cosmetic crate rolls at POD in a
-/// later PR).
+/// The claim confirms collection. Completion already credited XP.
 struct HaulClaimReveal: Identifiable {
     let id: Int
     let missionName: String
-    let miles: Int?
+    let recordedXP: Int?
 }
 
 struct TheHaulShell: View {
@@ -107,13 +103,13 @@ struct TheHaulShell: View {
             if let r = claimReveal {
                 PostLoadPostedCelebration(
                     loadNumber: "",
-                    headline: "Recognition Earned",
+                    headline: "Reward claimed",
                     subline: r.missionName,
                     ctaTitle: "Continue",
-                    milesEarned: r.miles,
+                    missionXP: r.recordedXP,
                     hapticOnAppear: true,
-                    accessibilityLabelOverride: "Recognition earned. \(r.missionName)."
-                        + (r.miles.map { " \($0) miles earned." } ?? ""),
+                    accessibilityLabelOverride: "Reward claimed. \(r.missionName)."
+                        + (r.recordedXP.map { " \($0) mission XP." } ?? ""),
                     onContinue: { withAnimation(.easeInOut(duration: 0.2)) { claimReveal = nil } }
                 )
                 .transition(.opacity)
@@ -154,26 +150,24 @@ struct TheHaulShell: View {
     }
 
     private var seasonModel: HaulSeasonHeroModel? {
-        guard let p = profile else { return nil }
-        let lvl = p.level ?? 1
-        let standing = (p.title?.isEmpty == false) ? (p.title ?? "Rookie") : "Rookie"
-        let xp = p.currentXp ?? Int((p.currentMiles ?? 0).rounded())
-        let toNext = p.xpToNextLevel ?? 0
-        let target = p.nextLevelAt ?? (xp + max(1, toNext))
-        let sub = (p.rank != nil && p.totalUsers != nil)
-            ? "rank \(p.rank!) of \(p.totalUsers!)"
-            : "Your season standing"
-        let nextLine = toNext > 0
-            ? "\(toNext.formatted()) Miles to next Standing"
-            : "Top Standing reached"
+        guard let p = profile, let lvl = p.level, let progress = p.levelProgress else { return nil }
+        let sub: String
+        if let rank = p.rank, let total = p.totalUsers {
+            sub = "Rank \(rank) of \(total)"
+        } else {
+            sub = "Rank unavailable"
+        }
+        let nextLine = progress.earned >= progress.target
+            ? "Level update pending"
+            : "\((progress.target - progress.earned).formatted()) XP to next level"
         return HaulSeasonHeroModel(
             season: "THE HAUL",
-            tier: "STANDING · \(standing.uppercased())",
-            name: "Standing \(lvl)",
+            tier: p.title?.uppercased() ?? "",
+            name: "Level \(lvl)",
             sub: sub,
-            milesLabel: "MILES EARNED",
-            miles: xp,
-            milesTarget: target,
+            milesLabel: "LEVEL XP",
+            miles: progress.earned,
+            milesTarget: progress.target,
             nextTierLine: nextLine
         )
     }
@@ -221,10 +215,11 @@ struct TheHaulShell: View {
 // MARK: - Screen wrapper (Shell + BottomNav; registry id "060")
 
 struct TheHaulShellScreen: View {
+    @EnvironmentObject private var session: EusoTripSession
     let theme: Theme.Palette
     var body: some View {
         Shell(theme: theme) {
-            TheHaulShell()
+            TheHaulShell().id(session.authenticatedScope)
         } nav: {
             BottomNav(
                 leading: driverNavLeading_haul(),

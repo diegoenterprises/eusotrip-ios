@@ -82,13 +82,13 @@ enum ScreenRegistry {
             .init(id: "012", title: "DVIR Submitted",             role: .driver) { p in AnyView(DvirSubmittedScreen(theme: p)) },
             .init(id: "013", title: "Active — Enroute",           role: .driver) { p in AnyView(ActiveEnrouteScreen(theme: p)) },
             .init(id: "014", title: "Approaching Pickup",         role: .driver) { p in AnyView(ApproachingPickupScreen(theme: p)) },
-            .init(id: "015", title: "At Gate · Awaiting Dock",    role: .driver) { p in AnyView(AtGateAwaitingDockScreen(theme: p)) },
+            .init(id: "015", title: "Arrival pass", role: .driver) { p in AnyView(DriverArrivalPassScreen(theme: p)) },
             .init(id: "016", title: "Pickup · Loading",           role: .driver) { p in AnyView(PickupLoadingScreen(theme: p)) },
             .init(id: "017", title: "Pickup · BOL Signing",       role: .driver) { p in AnyView(PickupBolSigningScreen(theme: p)) },
             .init(id: "018", title: "Active Enroute · Loaded",    role: .driver) { p in AnyView(ActiveEnrouteLoadedScreen(theme: p)) },
             .init(id: "019", title: "HOS Duty Status",            role: .driver) { p in AnyView(HosDutyStatusScreen(theme: p)) },
             .init(id: "020", title: "Approaching Delivery",       role: .driver) { p in AnyView(ApproachingDeliveryScreen(theme: p)) },
-            .init(id: "021", title: "At Receiver Gate",           role: .driver) { p in AnyView(AtReceiverGateScreen(theme: p)) },
+            .init(id: "021", title: "Arrival pass", role: .driver) { p in AnyView(DriverArrivalPassScreen(theme: p)) },
             .init(id: "022", title: "Dock Assigned",              role: .driver) { p in AnyView(DockAssignedScreen(theme: p)) },
             .init(id: "023", title: "Backing In",                 role: .driver) { p in AnyView(BackingInScreen(theme: p)) },
             .init(id: "024", title: "Unloading",                  role: .driver) { p in AnyView(UnloadingScreen(theme: p)) },
@@ -105,7 +105,7 @@ enum ScreenRegistry {
             .init(id: "035", title: "En Route Drive",             role: .driver) { p in AnyView(EnRouteDriveScreen(theme: p)) },
             .init(id: "036", title: "ESANG Smart Stop",           role: .driver) { p in AnyView(eSangSmartStopScreen(theme: p)) },
             .init(id: "037", title: "Approaching Receiver",       role: .driver) { p in AnyView(ApproachingReceiverScreen(theme: p)) },
-            .init(id: "038", title: "At Receiver Gate · Hazmat",  role: .driver) { p in AnyView(AtReceiverGateFullScreen(theme: p)) },
+            .init(id: "038", title: "Arrival pass", role: .driver) { p in AnyView(DriverArrivalPassScreen(theme: p)) },
             .init(id: "039", title: "Backing Assist · Receiver",  role: .driver) { p in AnyView(BackingAssistReceiverScreen(theme: p)) },
             .init(id: "040", title: "Discharge in Progress",      role: .driver) { p in AnyView(DischargeInProgressScreen(theme: p)) },
             .init(id: "041", title: "Discharge Complete",         role: .driver) { p in AnyView(DischargeCompleteScreen(theme: p)) },
@@ -115,7 +115,7 @@ enum ScreenRegistry {
             .init(id: "045", title: "Departing Receiver",         role: .driver) { p in AnyView(DepartingReceiverScreen(theme: p)) },
             .init(id: "046", title: "Sequenced Leg Approach",     role: .driver) { p in AnyView(SequencedLegApproachScreen(theme: p)) },
             .init(id: "047", title: "Arrival Checkpoint",         role: .driver) { p in AnyView(ArrivalCheckpointScreen(theme: p)) },
-            .init(id: "048", title: "Arrival-Gate Task Active",   role: .driver) { p in AnyView(ArrivalGateTaskActiveScreen(theme: p)) },
+            .init(id: "048", title: "Arrival pass", role: .driver) { p in AnyView(DriverArrivalPassScreen(theme: p)) },
             .init(id: "049", title: "Task Result",                role: .driver) { p in AnyView(TaskResultScreen(theme: p)) },
             .init(id: "050", title: "Next Beat Live",             role: .driver) { p in AnyView(NextBeatLiveScreen(theme: p)) },
             .init(id: "051", title: "Beat Complete",              role: .driver) { p in AnyView(BeatCompleteScreen(theme: p)) },
@@ -284,6 +284,7 @@ enum ScreenRegistry {
             .init(id: "067d",   title: "Driver · Me · Vehicle",     role: .driver) { p in AnyView(DriverMeVehicleHubScreen(theme: p)) },
             .init(id: "067e",   title: "Driver · Me · Operations",  role: .driver) { p in AnyView(DriverMeOperationsHubScreen(theme: p)) },
             .init(id: "067f",   title: "Driver · Me · The Haul",    role: .driver) { p in AnyView(DriverMeHaulHubScreen(theme: p)) },
+            .init(id: "ME72", title: "Me · Market intelligence",      role: .driver) { p in AnyView(MEMarketScreen(theme: p)) },
             .init(id: "067g",   title: "Driver · Me · Settings",    role: .driver) { p in AnyView(DriverMeSettingsHubScreen(theme: p)) },
             // EusoTrip Pulse (Apple Watch pairing) — registered for
             // BOTH roles so Driver and Shipper Me Settings hubs both
@@ -292,7 +293,7 @@ enum ScreenRegistry {
             .init(id: "PULSE",  title: "EusoTrip Pulse",             role: .shipper) { p in AnyView(PulseSettingsScreen(theme: p)) },
             // 2026-05-30 — the-oath §42/§48 driver ports.
             .init(id: "112",    title: "Driver · Load Closed (Settlement)", role: .driver) { p in AnyView(DriverClosedScreen(theme: p)) },
-            .init(id: "161",    title: "Driver · Gate Pass",         role: .driver) { p in AnyView(DriverGatePass_161(appointmentId: 0).environment(\.palette, p)) },
+            .init(id: "161", title: "Arrival pass", role: .driver) { p in AnyView(DriverArrivalPassScreen(theme: p)) },
             .init(id: "162",    title: "Driver · Wellness & Fatigue", role: .driver) { p in AnyView(DriverWellnessFatigue_162().environment(\.palette, p)) },
         ]
 
@@ -1784,7 +1785,7 @@ enum ScreenRegistry {
             // state so a failed assign on row B doesn't disturb row A's
             // idle CTA. Closes the Terminal role's two-screen-depth track,
             // bringing parity with Escort 600 → 601 (147th firing).
-            .init(id: "701", title: "Terminal · Gate Queue",          role: .terminal) { p in AnyView(TerminalGateQueueScreen(theme: p)) },
+            .init(id: "701", title: "Terminal · Gate Queue",          role: .terminal) { p in AnyView(TerminalAccessScanScreen(arrival: true, theme: p)) },
             // 702 Terminal · Yard Map — third real brick on the Terminal
             // Manager role track (154th eusotrip-killers firing). Drilled
             // into from 700_TerminalHome's "Yard" trailing nav slot —

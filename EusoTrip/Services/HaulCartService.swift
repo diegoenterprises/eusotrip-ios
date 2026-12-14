@@ -38,6 +38,7 @@ public struct HaulRewardLine: Decodable, Hashable, Identifiable, Sendable {
 }
 
 public struct HaulCartState: Decodable, Hashable, Sendable {
+    public let checkoutToken: String?
     public let items: [HaulRewardLine]
     public let totalCost: Int
     public let balance: Int
@@ -53,6 +54,7 @@ public struct HaulCheckoutReceiptLine: Decodable, Hashable, Sendable {
 }
 
 public struct HaulCheckoutReceipt: Decodable, Hashable, Sendable {
+    public let checkoutToken: String
     public let success: Bool
     public let itemsRedeemed: Int
     public let totalCost: Int
@@ -93,7 +95,7 @@ public final class HaulCartService: ObservableObject {
     public static let shared = HaulCartService()
 
     @Published public private(set) var cart: HaulCartState = HaulCartState(
-        items: [], totalCost: 0, balance: 0, sufficientFunds: true, itemCount: 0
+        checkoutToken: nil, items: [], totalCost: 0, balance: 0, sufficientFunds: true, itemCount: 0
     )
     @Published public private(set) var catalog: HaulRewardsStoreResponse? = nil
     @Published public private(set) var isLoading: Bool = false
@@ -162,19 +164,29 @@ public final class HaulCartService: ObservableObject {
     /// Atomic checkout — server validates balance + stock, debits Haul
     /// miles once, writes one rewards row per item, clears cart.
     public func checkout() async -> HaulCheckoutReceipt? {
+        guard !isCheckingOut else { return nil }
+        guard let token = cart.checkoutToken, !token.isEmpty, !cart.items.isEmpty else {
+            lastError = "Refresh the cart before you place an order."
+            return nil
+        }
         isCheckingOut = true
+        lastReceipt = nil
         lastError = nil
         defer { isCheckingOut = false }
-        struct EmptyIn: Encodable {}
+        struct Order: Encodable { let checkoutToken: String }
         do {
             let receipt: HaulCheckoutReceipt = try await EusoTripAPI.shared.mutation(
-                "advancedGamification.cartCheckout", input: EmptyIn()
+                "advancedGamification.cartCheckout", input: Order(checkoutToken: token)
             )
+            guard receipt.success, receipt.checkoutToken == token else {
+                lastError = "Check your purchase history before you order again."
+                return nil
+            }
             lastReceipt = receipt
             await loadCart()
             return receipt
         } catch {
-            lastError = (error as NSError).localizedDescription
+            lastError = "We could not confirm the order. Check your purchase history."
             return nil
         }
     }
@@ -189,7 +201,7 @@ public final class HaulCartService: ObservableObject {
             )
             cart = result
         } catch {
-            // Quiet — cart stays at empty; lastError already set by caller.
+            lastError = "The cart did not refresh. Check your purchase history."
         }
     }
 }

@@ -22,7 +22,7 @@
 //    • The sheet's claim / start CTAs call `gamification.claimMissionReward`
 //      and `gamification.startMission` respectively. When the backend
 //      rejects with `success: false`, the server's `message` string is
-//      surfaced verbatim in a toast.
+//      checked against the request. Unconfirmed actions remain in context.
 //    • When the server returns three empty buckets, the screen renders
 //      the canonical `EusoEmptyState` primitive. There are no placeholder
 //      mission cards or "coming soon" copy baked into the view.
@@ -57,7 +57,15 @@ import SwiftUI
 struct TheHaulMissions: View {
     @Environment(\.palette) var palette
 
-    @StateObject private var store = TheHaulMissionsStore()
+    @EnvironmentObject private var session: EusoTripSession
+    let owner: EusoTripSession.AuthenticatedScope
+    @StateObject private var store: TheHaulMissionsStore
+    @State private var actionNote: String?
+
+    init(owner: EusoTripSession.AuthenticatedScope, userID: Int) {
+        self.owner = owner
+        _store = StateObject(wrappedValue: TheHaulMissionsStore(owner: userID))
+    }
 
     /// Active filter chip. `nil` = "All" (no bucket filter).
     @State private var filter: TheHaulMissionsStore.Bucket? = nil
@@ -68,7 +76,6 @@ struct TheHaulMissions: View {
 
     /// Toast message shown after a start/claim call. Auto-hides in 3s.
     @State private var toast: String? = nil
-    @State private var toastIsError: Bool = false
     @State private var toastTask: Task<Void, Never>? = nil
 
     /// True while a start/claim call is in flight — disables the row CTAs
@@ -80,6 +87,7 @@ struct TheHaulMissions: View {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: Space.s5) {
                     header
+                    if let actionNote { Text(actionNote).font(EType.caption).foregroundStyle(palette.textPrimary) }
                     filterChipsRow
                     bodyContent
                 }
@@ -99,6 +107,7 @@ struct TheHaulMissions: View {
         .sheet(item: bindingForDetailSheet()) { row in
             MissionDetailSheet(
                 row: row,
+                actionNote: $actionNote,
                 isInFlight: inFlightMissionId == row.id,
                 onStart: { Task { await start(row) } },
                 onClaim: { Task { await claim(row) } },
@@ -528,12 +537,7 @@ struct TheHaulMissions: View {
 
     private func toastBanner(_ msg: String) -> some View {
         HStack(spacing: Space.s2) {
-            Image(systemName: toastIsError ? "exclamationmark.triangle" : "checkmark.circle")
-                .foregroundStyle(
-                    toastIsError
-                    ? AnyShapeStyle(palette.danger)
-                    : AnyShapeStyle(LinearGradient.diagonal)
-                )
+            Image(systemName: "checkmark.circle").foregroundStyle(LinearGradient.diagonal)
             Text(msg)
                 .font(EType.caption)
                 .foregroundColor(palette.textPrimary)
@@ -547,9 +551,9 @@ struct TheHaulMissions: View {
         .padding(.horizontal, Space.s5)
     }
 
-    private func showToast(_ msg: String, isError: Bool) {
+    private func showToast(_ msg: String) {
         toastTask?.cancel()
-        withAnimation { toast = msg; toastIsError = isError }
+        withAnimation { toast = msg }
         toastTask = Task {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if !Task.isCancelled {
@@ -562,44 +566,36 @@ struct TheHaulMissions: View {
 
     // MARK: - Mutations
 
-    private func start(_ row: TheHaulMissionsStore.Row) async {
-        guard inFlightMissionId == nil else { return }
-        inFlightMissionId = row.id
-        let err = await store.startMission(missionId: row.id)
-        inFlightMissionId = nil
-        if let err {
-            showToast(err, isError: true)
-        } else {
-            showToast("Mission started", isError: false)
-            openMissionId = nil
-        }
-    }
+    private func start(_ row: TheHaulMissionsStore.Row) async { await change(.start, row) }
+    private func claim(_ row: TheHaulMissionsStore.Row) async { await change(.claim, row) }
+    private func cancel(_ row: TheHaulMissionsStore.Row) async { await change(.cancel, row) }
 
-    private func claim(_ row: TheHaulMissionsStore.Row) async {
-        guard inFlightMissionId == nil else { return }
-        inFlightMissionId = row.id
-        let err = await store.claimMissionReward(missionId: row.id)
-        inFlightMissionId = nil
-        if let err {
-            showToast(err, isError: true)
-        } else {
-            let reward = row.projection.rewardLabel ?? "Reward credited"
-            showToast("Claimed - \(reward)", isError: false)
-            openMissionId = nil
+    @MainActor private func change(_ action: GamificationAPI.MissionChange, _ row: TheHaulMissionsStore.Row) async {
+        guard inFlightMissionId == nil, session.authenticatedScope == owner,
+              let id = Int(owner.userID) else { return }
+        guard case .loaded(let snapshot) = store.state, snapshot.rows(for: row.bucket).contains(row),
+              let command = GamificationAPI.MissionCommand(action, owner: id, id: row.id, completion: row.raw.completedAt) else {
+            actionNote = "Check the mission status. Pull down to refresh."
+            return
         }
-    }
-
-    private func cancel(_ row: TheHaulMissionsStore.Row) async {
-        guard inFlightMissionId == nil else { return }
         inFlightMissionId = row.id
-        let err = await store.cancelMission(missionId: row.id)
+        actionNote = nil
+        let result = try? await EusoTripAPI.shared.gamification.changeMission(command)
+        guard session.authenticatedScope == owner else { return }
         inFlightMissionId = nil
-        if let err {
-            showToast(err, isError: true)
-        } else {
-            showToast("Mission cancelled", isError: false)
+        if let result, result.success {
             openMissionId = nil
+            switch action {
+            case .start: showToast("Mission started.")
+            case .cancel: showToast("Mission canceled.")
+            case .claim:
+                if let xp = result.xpRecorded, xp > 0 { showToast("Claim confirmed. \(xp) XP recorded.") }
+                else { showToast("Claim confirmed.") }
+            }
+        } else {
+            actionNote = result?.message ?? "Change not confirmed. Check Missions before you retry."
         }
+        await store.refresh()
     }
 
     // MARK: - Format helpers
@@ -631,6 +627,7 @@ private struct MissionDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let row: TheHaulMissionsStore.Row
+    @Binding var actionNote: String?
     let isInFlight: Bool
     let onStart: () -> Void
     let onClaim: () -> Void
@@ -647,6 +644,7 @@ private struct MissionDetailSheet: View {
                 progressBlock
                 rewardBlock
                 windowBlock
+                if let actionNote { Text(actionNote).font(EType.caption).foregroundStyle(palette.textPrimary) }
                 bottomCTA
             }
             .padding(.horizontal, Space.s5)
@@ -929,10 +927,16 @@ private struct MissionDetailSheet: View {
 
 struct TheHaulMissionsScreen: View {
     let theme: Theme.Palette
+    @EnvironmentObject private var session: EusoTripSession
 
     var body: some View {
         Shell(theme: theme) {
-            TheHaulMissions()
+            if let owner = session.authenticatedScope, owner.role.uppercased() == "DRIVER",
+               let id = Int(owner.userID), id > 0 {
+                TheHaulMissions(owner: owner, userID: id).id(owner)
+            } else {
+                Text("Sign in as a driver to check missions.")
+            }
         } nav: {
             BottomNav(
                 leading: driverNavLeading_061(),

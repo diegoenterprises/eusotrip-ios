@@ -1309,87 +1309,11 @@ private enum _DeletedMissionsBody {
 }
 
 // MARK: - 5b. Rewards
-//
-// Ports the web `rewardsRouter` surface (server/routers/rewards.ts) into
-// the Me tab. Drivers earn **points** (spendable currency) and **XP**
-// (tier progression) by completing missions; the Rewards sheet is where
-// those balances live and get redeemed. Five regions:
-//   • Balance hero — points + tier + tier progress
-//   • Tier ladder — Bronze → Silver → Gold → Platinum → Diamond
-//   • Ready-to-open crates — rarity-graded mystery rewards
-//   • Rewards catalog — fuel cards, cash payouts, gear, swag
-//   • Recent redemption history
-//
-// Tier thresholds mirror the server enum (0 / 2,500 / 7,500 / 14,000 /
-// 25,000 XP). Crate rarities: common · rare · epic · legendary.
 
 struct MeRewardsView: View {
-    @Environment(\.palette) var palette
-
-    // Canonical wiring: `gamification.getRewardsCatalog` (MCP-verified at
-    // frontend/server/routers/gamification.ts:377). Returns
-    // { availablePoints, rewards: [...], categories }. Role-filtered.
-    @StateObject private var rewardsStore = RewardsStore()
-
     var body: some View {
-        switch rewardsStore.state {
-        case .loading:
-            ProgressView().frame(maxWidth: .infinity).task { await rewardsStore.refresh() }
-        case .empty:
-            EusoEmptyState(
-                systemImage: "gift",
-                title: "No rewards unlocked yet",
-                subtitle: "Complete missions and clear loads to earn points. Your catalog surfaces the moment a reward qualifies.",
-                comingSoon: false
-            )
-            .task { await rewardsStore.refresh() }
-        case .error:
-            EusoEmptyState(
-                systemImage: "gift",
-                title: "Couldn't load rewards",
-                subtitle: "We'll retry when you pull to refresh."
-            )
-            .task { await rewardsStore.refresh() }
-        case .loaded(let rewards):
-            VStack(spacing: Space.s3) {
-                ForEach(rewards) { r in
-                    HStack(alignment: .center, spacing: Space.s3) {
-                        ZStack {
-                            Circle().fill(LinearGradient.diagonal.opacity(0.18))
-                                .frame(width: 44, height: 44)
-                            Image(systemName: "gift")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(LinearGradient.diagonal)
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(r.name)
-                                .font(EType.bodyStrong)
-                                .foregroundStyle(palette.textPrimary)
-                            if let cat = r.category {
-                                Text(cat.capitalized)
-                                    .font(EType.caption)
-                                    .foregroundStyle(palette.textSecondary)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        Text("\(r.pointsCost) pts")
-                            .font(EType.bodyStrong)
-                            .foregroundStyle(LinearGradient.diagonal)
-                            .monospacedDigit()
-                    }
-                    .padding(Space.s3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .eusoCard(radius: Radius.lg)
-                }
-            }
-        }
+        EusoEmptyState(systemImage: "gift", title: "Rewards are unavailable", subtitle: "Standing XP tracks progress. You cannot spend it.", comingSoon: false)
     }
-}
-
-// Old Rewards body (tiers + crates + catalog + history) deleted. The
-// legacy stub below keeps the file parseable through this PR.
-private enum _DeletedRewardsBody {
-    static let _parserAnchor: [Int] = []
 }
 
 // MARK: - 6. Badges
@@ -2606,71 +2530,7 @@ struct MeHaulView: View {
 
 // Internal (was private) so TheHaulShell can host it.
 struct HaulLeaderboardTab: View {
-    @Environment(\.palette) var palette
-
-    // Canonical wiring: `gamification.getLeaderboard` (MCP-verified at
-    // frontend/server/routers/gamification.ts:294). Role-filtered by
-    // default — drivers see drivers, catalysts see catalysts, etc.
-    @StateObject private var leaderboardStore = LeaderboardStore()
-
-    var body: some View {
-        switch leaderboardStore.state {
-        case .loading:
-            ProgressView().frame(maxWidth: .infinity).task { await leaderboardStore.refresh() }
-        case .empty:
-            EusoEmptyState(
-                systemImage: "trophy",
-                title: "Season still warming up",
-                subtitle: "First rankings post after the weekend reset. Your loads this week feed the board.",
-                comingSoon: false
-            )
-            .task { await leaderboardStore.refresh() }
-        case .error:
-            EusoEmptyState(
-                systemImage: "trophy",
-                title: "Couldn't load leaderboard",
-                subtitle: "Pull to refresh, the Haul service will be back momentarily."
-            )
-            .task { await leaderboardStore.refresh() }
-        case .loaded(let rows):
-            // Recomposed onto the bespoke 068 HaulStandingRow primitive —
-            // medal discs for the top 3, the self-row washed in the brand
-            // diagonal, stacked in one eusoCard with faint dividers. Honest:
-            // this capped top-20 store has no true denominator, so NO
-            // rank-hero percentile/total is fabricated here (brick 064 owns
-            // the full rank hero via LeaderboardSnapshotStore's real
-            // myRank / totalParticipants).
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: Space.s2) {
-                    Text("STANDINGS")
-                        .font(EType.micro).tracking(1.3)
-                        .foregroundStyle(palette.textTertiary)
-                        .padding(.horizontal, Space.s2)
-                    VStack(spacing: 0) {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
-                            HaulStandingRow(m: .init(
-                                id: row.rank,
-                                rank: row.rank,
-                                name: row.displayName,
-                                lane: "",
-                                points: row.score.formatted(),
-                                isMe: row.isCurrentDriver
-                            ))
-                            if idx < rows.count - 1 {
-                                Rectangle().fill(palette.borderFaint)
-                                    .frame(height: 1).padding(.horizontal, 12)
-                            }
-                        }
-                    }
-                    .padding(.vertical, Space.s1)
-                    .eusoCard(radius: Radius.lg, intensity: .standard)
-                }
-                .padding(.horizontal, Space.s2)
-                .padding(.top, Space.s2)
-                .padding(.bottom, Space.s4)
-            }
-        }
-    }
+    var body: some View { TheHaulLeaderboard(embedded: true) }
 }
 
 // MARK: - Haul · Lobby tab (moderated driver chat)
@@ -3022,7 +2882,14 @@ struct HaulMissionsTab: View {
     /// also embeds this tab stays unchanged.
     var onClaimReveal: (HaulClaimReveal) -> Void = { _ in }
 
-    @State private var response: GamificationAPI.MissionsResponse?
+    @EnvironmentObject private var session: EusoTripSession
+    private struct Roster: Decodable {
+        let active, available, completed: [GamificationAPI.Mission]
+        let countryCounted: Bool?
+        let countryKnown: Bool?
+    }
+    @State private var owner: EusoTripSession.AuthenticatedScope?
+    @State private var response: Roster?
     @State private var isLoading: Bool = false
     @State private var lastError: String?
     @State private var mutatingId: Int?
@@ -3034,7 +2901,7 @@ struct HaulMissionsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s3) {
-            if let note = actionNote {
+            if owner == session.authenticatedScope, let note = actionNote {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "info.circle.fill")
                         .font(.system(size: 12))
@@ -3068,41 +2935,67 @@ struct HaulMissionsTab: View {
                     title: "Couldn't load missions",
                     subtitle: err
                 )
-            } else if let r = response {
-                if !r.active.isEmpty {
-                    sectionHeader("Active")
-                    ForEach(r.active) { m in
-                        missionCard(m)
+                Button("Try again") { Task { await refresh() } }
+            } else if let r = response, owner == session.authenticatedScope {
+                if r.countryCounted != true || r.countryKnown != true {
+                    EusoEmptyState(systemImage: "flag.checkered", title: "Missions are unavailable",
+                        subtitle: r.countryKnown == true ? "Missions are not available in your country yet." : "Check the country in your profile.",
+                        comingSoon: false)
+                } else {
+                    if !r.active.isEmpty {
+                        sectionHeader("Active")
+                        ForEach(r.active) { m in
+                            missionCard(m)
+                        }
                     }
-                }
-                if !r.available.isEmpty {
-                    sectionHeader("Available")
-                    ForEach(r.available.prefix(4)) { m in
-                        missionCard(m)
+                    if !r.available.isEmpty {
+                        sectionHeader("Available")
+                        ForEach(r.available.prefix(4)) { m in
+                            missionCard(m)
+                        }
                     }
-                }
-                if r.active.isEmpty && r.available.isEmpty {
-                    EusoEmptyState(
-                        systemImage: "flag.checkered",
-                        title: "No missions right now",
-                        subtitle: "New missions post automatically as you run loads, AI generates them on top of the weekly drop.",
-                        comingSoon: false
-                    )
+                    if !r.completed.isEmpty {
+                        sectionHeader("Claimed")
+                        ForEach(r.completed) { m in
+                            missionCard(m)
+                        }
+                    }
+                    if r.active.isEmpty && r.available.isEmpty && r.completed.isEmpty {
+                        EusoEmptyState(
+                            systemImage: "flag.checkered",
+                            title: "No missions right now",
+                            subtitle: "Check again after your next load.",
+                            comingSoon: false
+                        )
+                    }
                 }
             }
         }
-        .task { await refresh() }
+        .task(id: session.authenticatedScope) {
+            response = nil
+            actionNote = nil
+            mutatingId = nil
+            lastError = nil
+            isLoading = false
+            owner = session.authenticatedScope
+            await refresh()
+        }
     }
 
     private func refresh() async {
+        guard let user = session.authenticatedScope, user == owner, let id = Int(user.userID), id > 0 else { return }
         isLoading = true
         lastError = nil
-        defer { isLoading = false }
+        defer { if owner == user { isLoading = false } }
         do {
-            response = try await EusoTripAPI.shared.gamification.getMissions()
+            let roster: Roster = try await EusoTripAPI.shared.query("gamification.getMissions",
+                input: GamificationAPI.GetMissionsInput(type: nil, category: nil, expectedUserId: id))
+            guard !Task.isCancelled, session.authenticatedScope == user, owner == user else { return }
+            response = roster
         } catch {
-            lastError = (error as? LocalizedError)?.errorDescription
-                ?? "Can't reach missions service"
+            guard !Task.isCancelled, session.authenticatedScope == user, owner == user else { return }
+            response = nil
+            lastError = "Check your connection. Try again."
         }
     }
 
@@ -3124,7 +3017,7 @@ struct HaulMissionsTab: View {
         let isAvailable = status == "not_started"
         let isInProgress = status == "in_progress"
         // Recomposed onto the bespoke 067 HaulMissionRow primitive (icon
-        // chip + gradient HaulProgressBar + Miles reward). The functional
+        // chip + gradient HaulProgressBar + mission XP). The functional
         // Start/Claim/Cancel CTAs are preserved below the row.
         let xp = m.xpReward ?? 0
         let tint: Color = isClaimable ? Brand.success
@@ -3141,7 +3034,7 @@ struct HaulMissionsTab: View {
         }()
         let row = HaulMissionRowModel(
             id: m.id, title: m.name, sub: subline,
-            reward: xp > 0 ? "+\(xp) Miles" : "",
+            reward: xp > 0 ? "\(xp) XP" : "",
             progress: pct, progressLabel: rowLabel,
             tint: tint, ready: isClaimable || isClaimed
         )
@@ -3167,7 +3060,7 @@ struct HaulMissionsTab: View {
                     .background(RoundedRectangle(cornerRadius: Radius.md, style: .continuous).fill(LinearGradient.diagonal))
                 }
                 .buttonStyle(.plain)
-                .disabled(mutatingId == m.id)
+                .disabled(mutatingId != nil)
             } else if isAvailable {
                 Button {
                     Task { await start(m) }
@@ -3189,7 +3082,7 @@ struct HaulMissionsTab: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(mutatingId == m.id)
+                .disabled(mutatingId != nil)
             } else if isClaimed {
                 HStack(spacing: 4) {
                     Image(systemName: "checkmark.seal.fill")
@@ -3227,7 +3120,7 @@ struct HaulMissionsTab: View {
                         .overlay(Capsule().strokeBorder(palette.textTertiary.opacity(0.5), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
-                    .disabled(mutatingId == m.id)
+                    .disabled(mutatingId != nil)
                 }
             }
         }
@@ -3262,260 +3155,42 @@ struct HaulMissionsTab: View {
         return "\(fmt(current)) / \(fmt(target))\(suffix)"
     }
 
-    private func start(_ m: GamificationAPI.Mission) async {
-        await runMutation(m) {
-            try await EusoTripAPI.shared.gamification.startMission(missionId: m.id)
-        }
-    }
+    private func start(_ m: GamificationAPI.Mission) async { await runMutation(.start, m) }
+    private func claim(_ m: GamificationAPI.Mission) async { await runMutation(.claim, m) }
+    private func cancel(_ m: GamificationAPI.Mission) async { await runMutation(.cancel, m) }
 
-    private func claim(_ m: GamificationAPI.Mission) async {
-        await runMutation(m, onSuccess: { mission in
-            // Honest reveal payload — the mission name + the exact Miles the
-            // server credits (Mission.xpReward, already in hand). No fabricated
-            // balance / badge / rolled cosmetic crate (none come back on claim).
-            onClaimReveal(HaulClaimReveal(
-                id: mission.id,
-                missionName: mission.name,
-                miles: mission.xpReward
-            ))
-        }) {
-            try await EusoTripAPI.shared.gamification.claimMissionReward(missionId: m.id)
+    @MainActor private func runMutation(_ action: GamificationAPI.MissionChange, _ mission: GamificationAPI.Mission) async {
+        guard mutatingId == nil, let user = session.authenticatedScope, owner == user,
+              let id = Int(user.userID), let response, response.countryCounted == true,
+              response.countryKnown == true else { return }
+        guard (response.active + response.available + response.completed).contains(mission),
+              let command = GamificationAPI.MissionCommand(action, owner: id, id: mission.id, completion: mission.completedAt) else {
+            actionNote = "Check the mission status. Refresh Missions."
+            await refresh()
+            return
         }
-    }
-
-    private func cancel(_ m: GamificationAPI.Mission) async {
-        await runMutation(m) {
-            try await EusoTripAPI.shared.gamification.cancelMission(missionId: m.id)
-        }
-    }
-
-    /// Shared mutation runner. Owns the spinner window (`mutatingId`)
-    /// INDEPENDENTLY of the follow-up refresh — it resets `mutatingId` the
-    /// instant the mutation returns, so a slow or cancelled `refresh()` can
-    /// never freeze the CTA on "Starting…/Claiming…/Cancelling…". That
-    /// coupling (the old `defer { mutatingId = nil }` running *after*
-    /// `await refresh()`) was the founder's stuck-button bug. It also
-    /// surfaces the server's `success:false` reason (HOS block, already in
-    /// progress, 10-active cap, "can't cancel while a load is in progress")
-    /// as an honest banner instead of silently reverting to "Start mission".
-    private func runMutation(
-        _ m: GamificationAPI.Mission,
-        onSuccess: ((GamificationAPI.Mission) -> Void)? = nil,
-        _ action: @escaping () async throws -> GamificationAPI.MissionActionResult
-    ) async {
-        mutatingId = m.id
+        mutatingId = mission.id
         actionNote = nil
-        let result: GamificationAPI.MissionActionResult
-        do {
-            result = try await action()
-        } catch {
-            mutatingId = nil
-            actionNote = (error as? LocalizedError)?.errorDescription
-                ?? "Couldn't reach the missions service. Try again."
-            return
-        }
+        let result = try? await EusoTripAPI.shared.gamification.changeMission(command)
+        guard owner == user, session.authenticatedScope == user else { return }
         mutatingId = nil
-        if !result.success {
-            actionNote = result.message ?? "That action isn't available right now."
-            return
+        if let result, result.success {
+            if action == .claim {
+                onClaimReveal(HaulClaimReveal(id: mission.id, missionName: mission.name,
+                    recordedXP: result.xpRecorded.flatMap { $0 > 0 ? $0 : nil }))
+            }
+        } else {
+            actionNote = result?.message ?? "Change not confirmed. Check Missions before you retry."
         }
-        // Success hook (e.g. the claim Recognition reveal) fires AFTER
-        // mutatingId is cleared and independently of refresh(), so the CTA
-        // can never freeze and the reveal never blocks on the network.
-        onSuccess?(m)
         await refresh()
     }
 }
 
 // MARK: - Haul · Rewards snapshot tab
-//
-// Wired to `gamification.getRewardsCatalog` (MCP-verified at
-// frontend/server/routers/gamification.ts:377). Server returns
-// `{availablePoints, rewards, categories}` — role-scoped by the
-// current user's role. The redeem CTA hits `gamification.
-// redeemReward` on tap. No fake points. No fake catalog items.
 
-// Internal (was private) so TheHaulShell can host it.
 struct HaulRewardsTab: View {
-    @Environment(\.palette) var palette
-
-    @State private var availablePoints: Int = 0
-    @State private var rewards: [RewardItem] = []
-    @State private var isLoading: Bool = false
-    @State private var lastError: String?
-    @State private var redeemingId: String?
-    // 2026-06-02 — WAVE-0 orphan recovery: the bespoke 067 Redemption
-    // Shop (TheHaulRedemptionShopView) was built but never reachable.
-    // Surfaced here behind the points header's "Shop" button.
-    @State private var showShop: Bool = false
-
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.s3) {
-            pointsHeader
-            if isLoading && rewards.isEmpty {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, Space.s4)
-            } else if let err = lastError, rewards.isEmpty {
-                EusoEmptyState(
-                    systemImage: "gift",
-                    title: "Couldn't load rewards",
-                    subtitle: err
-                )
-            } else if rewards.isEmpty {
-                EusoEmptyState(
-                    systemImage: "gift",
-                    title: "Nothing unlocked yet",
-                    subtitle: "Catalog opens as you earn points. Complete missions and clear loads to start redeeming.",
-                    comingSoon: false
-                )
-            } else {
-                ForEach(rewards) { r in
-                    rewardRow(r)
-                }
-            }
-        }
-        .task { await refresh() }
-        .sheet(isPresented: $showShop) {
-            NavigationStack { TheHaulRedemptionShopView() }
-        }
-    }
-
-    private var pointsHeader: some View {
-        HStack(alignment: .top, spacing: Space.s3) {
-            VStack(alignment: .leading, spacing: 2) {
-                // Vocabulary: "Miles" is the branded spendable balance
-                // (the Trillion-Dollar doctrine) — never "points"/"XP".
-                Text("MILES BALANCE")
-                    .font(EType.micro)
-                    .tracking(1.3)
-                    .foregroundStyle(palette.textTertiary)
-                Text(availablePoints.formatted())
-                    .font(EType.numeric)
-                    .foregroundStyle(LinearGradient.primary)
-                    .monospacedDigit()
-                Text(redeemableSubline)
-                    .font(EType.mono(.micro))
-                    .foregroundStyle(palette.textSecondary)
-            }
-            Spacer(minLength: 0)
-            Button { showShop = true } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "bag.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("Shop")
-                        .font(EType.caption)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .bold))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, Space.s3)
-                .padding(.vertical, 8)
-                .background(Capsule().fill(LinearGradient.diagonal))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(Space.s4)
-        .eusoCard(radius: Radius.lg, intensity: .feature)
-    }
-
-    /// Honest redeemable count — never a fabricated number; derived from
-    /// the live catalog vs the live balance.
-    private var redeemableSubline: String {
-        if rewards.isEmpty { return "Catalog opens as you earn" }
-        let n = rewards.filter { availablePoints >= $0.pointsCost && $0.inStock != false }.count
-        return n > 0 ? "\(n) reward\(n == 1 ? "" : "s") in reach" : "Keep earning to unlock rewards"
-    }
-
-    private func rewardRow(_ r: RewardItem) -> some View {
-        let affordable = availablePoints >= r.pointsCost
-        let busy = redeemingId == r.id
-        return HStack(alignment: .center, spacing: Space.s3) {
-            ZStack {
-                RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
-                    .fill(palette.tintNeutral.opacity(0.55))
-                if let urlStr = r.imageUrl, let url = URL(string: urlStr) {
-                    AsyncImage(url: url) { phase in
-                        if let img = phase.image {
-                            img.resizable().scaledToFit().padding(6)
-                        } else {
-                            Image(systemName: "gift")
-                                .font(.system(size: 20, weight: .semibold))
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                    }
-                } else {
-                    Image(systemName: "gift")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(palette.textSecondary)
-                }
-            }
-            .frame(width: 48, height: 48)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(r.name)
-                    .font(EType.bodyStrong)
-                    .foregroundStyle(palette.textPrimary)
-                if let cat = r.category, !cat.isEmpty {
-                    Text(cat.replacingOccurrences(of: "_", with: " ").capitalized)
-                        .font(EType.caption)
-                        .foregroundStyle(palette.textTertiary)
-                }
-            }
-            Spacer()
-            Button {
-                Task { await redeem(r) }
-            } label: {
-                HStack(spacing: 4) {
-                    if busy {
-                        ProgressView().tint(.white)
-                    } else {
-                        Text("\(r.pointsCost)")
-                            .monospacedDigit()
-                        Image(systemName: "sparkles")
-                    }
-                }
-                .font(EType.caption)
-                .foregroundStyle(.white)
-                .padding(.horizontal, Space.s3)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule().fill(affordable
-                                   ? AnyShapeStyle(LinearGradient.diagonal)
-                                   : AnyShapeStyle(palette.tintNeutral.opacity(0.55)))
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(!affordable || busy || (r.inStock == false))
-        }
-        .padding(Space.s3)
-        .eusoCard(radius: Radius.md, intensity: .standard)
-    }
-
-    private func refresh() async {
-        isLoading = true
-        lastError = nil
-        defer { isLoading = false }
-        do {
-            let (points, items) = try await EusoTripAPI.shared.gamification.getRewardsCatalog()
-            availablePoints = points
-            rewards = items
-        } catch {
-            lastError = (error as? LocalizedError)?.errorDescription
-                ?? "Can't reach rewards catalog"
-        }
-    }
-
-    private func redeem(_ r: RewardItem) async {
-        redeemingId = r.id
-        defer { redeemingId = nil }
-        do {
-            _ = try await EusoTripAPI.shared.rewards.redeem(itemId: r.id)
-            await refresh()
-        } catch {
-            lastError = (error as? LocalizedError)?.errorDescription
-                ?? "Couldn't redeem, try again in a moment."
-        }
+        EusoEmptyState(systemImage: "gift", title: "Rewards are unavailable", subtitle: "Standing XP tracks progress. You cannot spend it.", comingSoon: false)
     }
 }
 

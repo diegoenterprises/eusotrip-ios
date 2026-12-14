@@ -43,10 +43,8 @@ struct PostLoadPostedCelebration: View {
     /// empty the chip is hidden entirely (mission claims carry no human code).
     var codeText: String? = nil
     /// When set, the hero swaps the draw-on check for a gradient
-    /// "Miles Earned" numeral that counts up — the honest claimed value
-    /// (Mission.xpReward, the exact figure the server credits). Never a
-    /// fabricated balance/level/badge/crate.
-    var milesEarned: Int? = nil
+    /// Only show XP from a confirmed mission receipt.
+    var missionXP: Int? = nil
     /// Optional honest secondary line; rendered only when present.
     var rewardCaption: String? = nil
     var hapticOnAppear: Bool = false
@@ -60,7 +58,7 @@ struct PostLoadPostedCelebration: View {
     @State private var checkDraw: CGFloat = 0
     @State private var copySettled = false
     @State private var didFinish = false
-    @State private var milesShown: Int = 0
+    @State private var xpShown: Int = 0
 
     private var chipText: String? {
         if let codeText, !codeText.isEmpty { return codeText }
@@ -88,16 +86,13 @@ struct PostLoadPostedCelebration: View {
                     PostLoadAuroraBurstHalo(progress: celebrate ? 1 : 0,
                                             reduceMotion: reduceMotion)
                         .frame(width: 260, height: 260)
-                    if milesEarned != nil {
-                        // Recognition hero: the gradient Miles-Earned numeral
-                        // counts up behind the same aurora burst. Honest — it
-                        // is exactly the value the server credited.
+                    if missionXP != nil {
                         VStack(spacing: 2) {
-                            Text("MILES EARNED")
+                            Text("MISSION XP")
                                 .font(EType.micro)
                                 .tracking(1.4)
                                 .foregroundStyle(palette.textTertiary)
-                            Text("+\(milesShown)")
+                            Text("\(xpShown)")
                                 .font(.system(size: 54, weight: .bold, design: .monospaced))
                                 .foregroundStyle(LinearGradient.primary)
                                 .contentTransition(.numericText())
@@ -193,7 +188,7 @@ struct PostLoadPostedCelebration: View {
     private func run() {
         if reduceMotion {
             celebrate = true; checkDraw = 1; copySettled = true
-            milesShown = milesEarned ?? 0
+            xpShown = missionXP ?? 0
             // Give a Reduce-Motion user generous time to read before the
             // overlay auto-dismisses.
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.4) { finish() }
@@ -201,9 +196,9 @@ struct PostLoadPostedCelebration: View {
         }
         withAnimation(.spring(response: 0.5, dampingFraction: 0.6)) { checkDraw = 1 }
         withAnimation(.easeOut(duration: 1.05)) { celebrate = true }
-        if let m = milesEarned {
-            // Roll the Miles numeral up from zero (.numericText digit roll).
-            withAnimation(.snappy(duration: 0.7).delay(0.25)) { milesShown = m }
+        if let m = missionXP {
+            // Roll the XP numeral up from zero (.numericText digit roll).
+            withAnimation(.snappy(duration: 0.7).delay(0.25)) { xpShown = m }
         }
         withAnimation(.spring(response: 0.55, dampingFraction: 0.85).delay(0.2)) {
             copySettled = true

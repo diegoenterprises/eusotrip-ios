@@ -8,12 +8,14 @@ import SwiftUI
 // MARK: - Outer shell
 
 struct RailDocumentIngestScreen: View {
+    @EnvironmentObject private var session: EusoTripSession
     let theme: Theme.Palette
     let documentId: String
 
     var body: some View {
         Shell(theme: theme) {
             RailDocumentIngestBody(documentId: documentId)
+                .id(session.authenticatedScope)
         } nav: {
             BottomNav(
                 leading: [NavSlot(label: "Home",      systemImage: "house",       isCurrent: false),
@@ -28,74 +30,7 @@ struct RailDocumentIngestScreen: View {
 
 // MARK: - Data shapes
 
-private struct ParsedDocument590: Decodable {
-    let confidence: Double?
-    let parseStatus: String?
-    let documentType: String?
-    let fieldsNormalized: Int?
-    let totalFields: Int?
-    let missingField: String?
-    let parseTimeSeconds: Double?
-    let parsedAgoLabel: String?
-}
-
-private struct ExtractedFields590: Decodable {
-    let waybillNumber: String?
-    let carrierName: String?
-    let trainSymbol: String?
-    let lane: String?
-    let etdLabel: String?
-    let etaLabel: String?
-    let containerDesc: String?
-    let commodity: String?
-    let terms: String?
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        
-        // Try to decode as flat structure first (direct field access)
-        var wb = try? c.decodeIfPresent(String.self, forKey: .waybillNumber)
-        var cn = try? c.decodeIfPresent(String.self, forKey: .carrierName)
-        var ts = try? c.decodeIfPresent(String.self, forKey: .trainSymbol)
-        var ln = try? c.decodeIfPresent(String.self, forKey: .lane)
-        var etd = try? c.decodeIfPresent(String.self, forKey: .etdLabel)
-        var eta = try? c.decodeIfPresent(String.self, forKey: .etaLabel)
-        var cd = try? c.decodeIfPresent(String.self, forKey: .containerDesc)
-        var cm = try? c.decodeIfPresent(String.self, forKey: .commodity)
-        var tm = try? c.decodeIfPresent(String.self, forKey: .terms)
-
-        // If the flat fields are empty, fall back to the server envelope (extractedData)
-        if wb == nil && cn == nil && ts == nil,
-           let ext = try? c.decodeIfPresent([String: AnyCodable].self, forKey: .extractedData) {
-            wb = ext["waybillNumber"]?.value as? String
-            cn = ext["carrierName"]?.value as? String
-            ts = ext["trainSymbol"]?.value as? String
-            ln = ext["lane"]?.value as? String
-            etd = ext["etdLabel"]?.value as? String
-            eta = ext["etaLabel"]?.value as? String
-            cd = ext["containerDesc"]?.value as? String
-            cm = ext["commodity"]?.value as? String
-            tm = ext["terms"]?.value as? String
-        }
-
-        waybillNumber = wb
-        carrierName = cn
-        trainSymbol = ts
-        lane = ln
-        etdLabel = etd
-        etaLabel = eta
-        containerDesc = cd
-        commodity = cm
-        terms = tm
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case waybillNumber, carrierName, trainSymbol, lane, etdLabel, etaLabel, containerDesc, commodity, terms
-        case extractedData
-    }
-}
-
-private struct AnyCodable: Codable {
+private struct AnyCodable: Decodable {
     let value: Any
 
     init(from decoder: Decoder) throws {
@@ -113,24 +48,16 @@ private struct AnyCodable: Codable {
         }
     }
 
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        if let int = value as? Int {
-            try container.encode(int)
-        } else if let string = value as? String {
-            try container.encode(string)
-        } else if let bool = value as? Bool {
-            try container.encode(bool)
-        } else if let double = value as? Double {
-            try container.encode(double)
+    var displayValue: String {
+        switch value {
+        case let string as String: return string
+        case let int as Int: return String(int)
+        case let double as Double: return String(format: "%g", double)
+        case let bool as Bool: return bool ? "Yes" : "No"
+        default: return ""
         }
     }
-}
 
-private struct DraftShipment590: Decodable {
-    let railId: String?
-    let companyName: String?
-    let status: String?
 }
 
 private struct DocDashboard590: Decodable {
@@ -158,53 +85,87 @@ private struct DocDashboard590: Decodable {
 
 private struct DocIdIn590: Encodable { let documentId: String }
 
+private struct DocumentExtractionWire590: Decodable {
+    struct Classification: Decodable {
+        let type: String
+        let confidence: Double
+    }
+
+    let documentId: String
+    let success: Bool
+    let status: String
+    let extractedData: [String: AnyCodable]?
+    let fieldsExtracted: Int
+    let confidence: Double
+    let classification: Classification
+    let regulatedFields: [String]
+    let grounded: Bool
+    let requiresHumanConfirmation: Bool
+    let warnings: [String]
+    let error: String?
+}
+
 // MARK: - Body
 
 private struct RailDocumentIngestBody: View {
     @Environment(\.palette) private var palette
     let documentId: String
 
-    @State private var parsed: ParsedDocument590? = nil
-    @State private var fields: ExtractedFields590? = nil
-    @State private var draft: DraftShipment590? = nil
+    @EnvironmentObject private var session: EusoTripSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: DocumentManagementAPI.Document?
+    @State private var choices: [DocumentManagementAPI.Document] = []
+    @State private var reading = false
+    private var activeID: String? {
+        let value = selected?.id ?? documentId
+        guard let n = Int(value), n > 0, String(n) == value else { return nil }
+        return value
+    }
+    @State private var extraction: DocumentExtractionWire590? = nil
     @State private var dashboard: DocDashboard590? = nil
     @State private var isCreating = false
+    @State private var loadError: String? = nil
+    @State private var actionMessage: String? = nil
 
     // MARK: Derived
 
-    private var confidence: Double   { parsed?.confidence ?? 0 }
-    private var confidencePct: Double { min(max(confidence, 0), 100) }
-    private var confidenceLabel: String { "\(Int(confidencePct))%" }
+    private var confidencePct: Double { min(max((extraction?.confidence ?? 0) * 100, 0), 100) }
+    private var confidenceLabel: String { !parseStatusOk ? "—" : "\(Int(confidencePct.rounded()))%" }
     private var parseStatusLabel: String {
-        switch (parsed?.parseStatus ?? "parsed").lowercased() {
-        case "parsed": return "PARSED"
-        case "failed": return "FAILED"
-        default:       return "REVIEWING"
+        if reading { return "READING" }
+        switch extraction?.status.lowercased() {
+        case "read": return "READ"
+        case "pending": return "READING"
+        case "nothing_read": return "NOTHING READ"
+        case "unreadable_type": return "UNREADABLE TYPE"
+        case "scanner_unavailable": return "SCANNER OFFLINE"
+        default: return "NOT READ"
         }
     }
     private var parseStatusOk: Bool {
-        (parsed?.parseStatus ?? "parsed").lowercased() == "parsed"
+        extraction?.status.lowercased() == "read" && extraction?.success == true
     }
     private var docTypeLabel: String {
-        switch (parsed?.documentType ?? "rail_waybill").lowercased() {
+        switch extraction?.classification.type.lowercased() {
         case "bill_of_lading": return "BILL OF LADING"
         case "booking":        return "BOOKING"
-        default:               return "RAIL WAYBILL"
+        case "rail_waybill", "waybill": return "RAIL WAYBILL"
+        case let value?: return (value.replacingOccurrences(of: "_", with: " ")).uppercased()
+        default: return "UNCLASSIFIED DOCUMENT"
         }
     }
-    private var fieldsNormalized: Int { parsed?.fieldsNormalized ?? 0 }
-    private var totalFields: Int      { parsed?.totalFields      ?? 14 }
-    private var missingField: String  { parsed?.missingField     ?? "-" }
-    private var parsedAgoLabel: String { parsed?.parsedAgoLabel  ?? "-" }
-    private var parseTimeLabel: String {
-        guard let t = parsed?.parseTimeSeconds else { return "" }
-        return " · \(Int(t))s parse"
-    }
-    private var docsToday: Int        { dashboard?.docsToday      ?? 0 }
+    private var fieldsNormalized: Int { extraction?.fieldsExtracted ?? 0 }
+    private var documentCount: String { dashboard?.totalDocuments.map(String.init) ?? "—" }
     private var docsStatusLabel: String { dashboard?.docsStatusLabel ?? "-" }
-    private var draftRailId: String   { draft?.railId     ?? "-" }
-    private var draftCompany: String  { draft?.companyName ?? "Eusorone Technologies" }
-    private var missingCount: Int     { totalFields - fieldsNormalized }
+    private var regulatedCount: Int { extraction?.regulatedFields.count ?? 0 }
+    private var extractedRows: [(String, String)] {
+        (extraction?.extractedData ?? [:])
+            .compactMap { key, value in
+                let rendered = value.displayValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                return rendered.isEmpty ? nil : (key, rendered)
+            }
+            .sorted { $0.0.localizedCaseInsensitiveCompare($1.0) == .orderedAscending }
+    }
 
     // MARK: View
 
@@ -216,7 +177,8 @@ private struct RailDocumentIngestBody: View {
                 IridescentHairline()
                 heroParseCard
                 extractedFieldsCard
-                activeDraftCard
+                if let loadError { statusBanner(loadError, color: Brand.danger) }
+                if let actionMessage { statusBanner(actionMessage, color: Brand.success) }
                 kpiStrip
                 ctaPair
                 Color.clear.frame(height: 96)
@@ -224,15 +186,16 @@ private struct RailDocumentIngestBody: View {
             .padding(.horizontal, Space.s4)
             .padding(.top, Space.s3)
         }
-        .task { await loadAll() }
+        .task(id: activeID) { await loadAll() }
+        .refreshable { await loadAll() }
     }
 
     // MARK: Eyebrow
 
     private var eyebrow: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text("✦ RAIL ENGINEER · DOC INTAKE")
-                .font(.system(size: 9, weight: .black))
+            Text("RAIL ENGINEER · DOC INTAKE")
+                .font(.system(size: 11, weight: .bold))
                 .kerning(1.0)
                 .foregroundStyle(LinearGradient.primary)
             Spacer()
@@ -247,20 +210,18 @@ private struct RailDocumentIngestBody: View {
 
     private var titleRow: some View {
         HStack(alignment: .top, spacing: Space.s3) {
-            // Back button circle
-            ZStack {
-                Circle()
-                    .fill(palette.bgCard)
-                    .overlay(Circle().stroke(Color.black.opacity(0.10), lineWidth: 1))
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                    .background(Circle().fill(palette.bgCard))
             }
-            .frame(width: 40, height: 40)
+            .accessibilityLabel("Back")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Document Ingest")
                     .font(.system(size: 22, weight: .bold))
                     .kerning(-0.3)
                     .foregroundColor(palette.textPrimary)
-                Text("Extraction · parse ok")
+                Text("Extracted values · Review required")
                     .font(.system(size: 11).monospaced())
                     .kerning(0.4)
                     .foregroundColor(palette.textSecondary)
@@ -268,10 +229,10 @@ private struct RailDocumentIngestBody: View {
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
                 Text(docTypeLabel)
-                    .font(.system(size: 9, weight: .black))
+                    .font(.system(size: 11, weight: .bold))
                     .kerning(0.6)
                     .foregroundColor(palette.textTertiary)
-                Text("parsed \(parsedAgoLabel)")
+                Text(parseStatusLabel)
                     .font(.system(size: 11).monospaced())
                     .kerning(0.4)
                     .foregroundColor(palette.textSecondary)
@@ -284,13 +245,24 @@ private struct RailDocumentIngestBody: View {
     private var heroParseCard: some View {
         VStack(alignment: .leading, spacing: Space.s2) {
             HStack {
-                Text("LAST PARSE · \(docTypeLabel)")
-                    .font(.system(size: 9, weight: .black))
+                Menu {
+                    ForEach(choices) { item in
+                        Button(item.name) {
+                            extraction = nil
+                            actionMessage = nil
+                            selected = item
+                        }
+                    }
+                } label: {
+                    Label(selected?.name ?? activeID.map { "Document " + $0 } ?? "Select a document", systemImage: "doc.text")
+                }
+                .disabled(reading || isCreating || choices.isEmpty)
+                    .font(.system(size: 11, weight: .bold))
                     .kerning(0.6)
                     .foregroundColor(palette.textTertiary)
                 Spacer()
-                Text("CLASSIFIED")
-                    .font(.system(size: 9, weight: .black))
+                Text("PROPOSAL")
+                    .font(.system(size: 11, weight: .bold))
                     .kerning(0.6)
                     .foregroundColor(palette.textTertiary)
             }
@@ -308,7 +280,7 @@ private struct RailDocumentIngestBody: View {
                 Text(parseStatusLabel)
                     .font(.system(size: 20, weight: .semibold).monospaced())
                     .kerning(0.2)
-                    .foregroundColor(parseStatusOk ? Brand.success : Brand.danger)
+                    .foregroundColor(parseStatusOk ? Brand.success : (extraction == nil ? palette.textSecondary : Brand.warning))
             }
 
             // Progress bar
@@ -319,17 +291,19 @@ private struct RailDocumentIngestBody: View {
                         .frame(height: 6)
                     RoundedRectangle(cornerRadius: 3)
                         .fill(LinearGradient.diagonal)
-                        .frame(width: geo.size.width * confidencePct / 100, height: 6)
+                        .frame(width: parseStatusOk ? geo.size.width * confidencePct / 100 : 0, height: 6)
                 }
             }
             .frame(height: 6)
 
-            Text("\(fieldsNormalized) of \(totalFields) rail_shipments fields normalized")
+            Text(extraction == nil ? "Field count unavailable" : "\(fieldsNormalized) field\(fieldsNormalized == 1 ? "" : "s") detected in the stored document")
                 .font(.system(size: 11, weight: .medium))
                 .kerning(0.2)
                 .foregroundColor(palette.textPrimary)
 
-            Text("\(missingCount) missing · \(missingField) · ESANG AI\(parseTimeLabel)")
+            Text(extraction == nil ? "Source unavailable" : extraction?.grounded == true
+                 ? "Location in document recorded · Confirmation required"
+                 : "No location in document recorded · Confirmation required")
                 .font(.system(size: 9).monospaced())
                 .kerning(0.3)
                 .foregroundColor(palette.textTertiary)
@@ -355,24 +329,34 @@ private struct RailDocumentIngestBody: View {
     private var extractedFieldsCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("EXTRACTED FIELDS · auto-classified")
-                    .font(.system(size: 9, weight: .black))
+                Text("EXTRACTED FIELDS · REVIEW REQUIRED")
+                    .font(.system(size: 11, weight: .bold))
                     .kerning(0.6)
                     .foregroundColor(palette.textTertiary)
                 Spacer()
-                Text("\(fieldsNormalized) / \(totalFields)")
-                    .font(.system(size: 9, weight: .black))
+                Text(extraction == nil ? "—" : "\(fieldsNormalized)")
+                    .font(.system(size: 11, weight: .bold))
                     .kerning(0.6)
                     .foregroundColor(palette.textTertiary)
             }
             .padding(.bottom, Space.s3)
 
-            fieldRow(label: "Waybill",         value: fields?.waybillNumber  ?? "-", mono: true)
-            fieldRow(label: "Carrier · Train",  value: [fields?.carrierName, fields?.trainSymbol].compactMap { $0 }.joined(separator: " · "), mono: true)
-            fieldRow(label: "Lane",             value: fields?.lane           ?? "-", mono: false)
-            fieldRow(label: "ETD · ETA",        value: [fields?.etdLabel, fields?.etaLabel].compactMap { $0 }.joined(separator: " → "), mono: false)
-            fieldRow(label: "Containers",       value: fields?.containerDesc  ?? "-", mono: true)
-            fieldRow(label: "Commodity · Terms", value: [fields?.commodity, fields?.terms].compactMap { $0 }.joined(separator: " · "), mono: false, isLast: true)
+            if extractedRows.isEmpty {
+                Text(activeID == nil ? "Select a document to review its values." : (reading ? "Reading document…" : "No values are available for review."))
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 10)
+            } else {
+                ForEach(Array(extractedRows.enumerated()), id: \.offset) { index, row in
+                    fieldRow(
+                        label: row.0.replacingOccurrences(of: "_", with: " "),
+                        value: row.1,
+                        mono: true,
+                        isLast: index == extractedRows.count - 1
+                    )
+                }
+            }
         }
         .padding(Space.s4)
         .background(
@@ -411,48 +395,6 @@ private struct RailDocumentIngestBody: View {
         }
     }
 
-    // MARK: Active draft card
-
-    private var activeDraftCard: some View {
-        HStack(spacing: Space.s3) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Brand.blue.opacity(0.10))
-                    .frame(width: 40, height: 40)
-                Image(systemName: "doc.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(Brand.blue)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text("New draft · awaiting confirm")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(palette.textPrimary)
-                Text("\(draftRailId) · DU · \(draftCompany)")
-                    .font(.system(size: 10).monospaced())
-                    .kerning(0.3)
-                    .foregroundColor(palette.textSecondary)
-            }
-            Spacer()
-            Text("DRAFT")
-                .font(.system(size: 10, weight: .black))
-                .kerning(0.4)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Brand.blue.opacity(0.12)))
-                .foregroundColor(Brand.blue)
-        }
-        .padding(.horizontal, Space.s4)
-        .padding(.vertical, 13)
-        .background(
-            RoundedRectangle(cornerRadius: 14)
-                .fill(palette.bgCard)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .stroke(Color.black.opacity(0.08), lineWidth: 1)
-                )
-        )
-    }
-
     // MARK: KPI strip (custom — first tile is gradient)
 
     private var kpiStrip: some View {
@@ -461,13 +403,13 @@ private struct RailDocumentIngestBody: View {
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 12).fill(LinearGradient.diagonal)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("DOCS TODAY")
-                        .font(.system(size: 9, weight: .black))
+                    Text("DOCUMENTS")
+                        .font(.system(size: 11, weight: .bold))
                         .kerning(0.6)
                         .foregroundColor(.white.opacity(0.85))
-                    Text("\(docsToday)")
+                    Text(documentCount)
                         .font(.system(size: 18, weight: .semibold).monospacedDigit())
-                        .foregroundColor(.white)
+                        .foregroundColor(palette.textPrimary)
                     Text(docsStatusLabel)
                         .font(.system(size: 9).monospaced())
                         .kerning(0.4)
@@ -476,45 +418,47 @@ private struct RailDocumentIngestBody: View {
                 .padding(14)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 66)
+            .frame(minHeight: 66)
 
-            MetricTile(label: "FIELDS",  value: "\(fieldsNormalized)")
-            MetricTile(label: "MISSING", value: "\(missingCount)",
-                       accent: missingCount > 0 ? Brand.warning : Brand.success)
+            MetricTile(label: "FIELDS",  value: extraction == nil ? "—" : "\(fieldsNormalized)")
+            MetricTile(label: "REGULATED", value: extraction == nil ? "—" : "\(regulatedCount)",
+                       accent: extraction == nil ? palette.textTertiary : (regulatedCount > 0 ? Brand.warning : Brand.success))
         }
     }
 
     // MARK: CTA pair
 
     private var rawDocumentLines: [String] {
-        [
-            "Document: \(documentId)",
-            "Type: \(parsed?.documentType ?? "-")",
-            "Status: \(parsed?.parseStatus ?? "-")",
-            "Confidence: \(parsed?.confidence.map { String(format: "%.0f%%", $0 * 100) } ?? "-")",
-            "Fields: \(parsed?.fieldsNormalized ?? 0) of \(parsed?.totalFields ?? 0)",
-            "Missing: \(parsed?.missingField ?? "-")",
-            "Waybill: \(fields?.waybillNumber ?? "-")",
-            "Carrier: \(fields?.carrierName ?? "-")",
-            "Lane: \(fields?.lane ?? "-")"
+        guard extraction != nil else { return ["No scan result is available."] }
+        var lines = [
+            "Document: \(activeID ?? "Select a document")",
+            "Type proposal: \(docTypeLabel)",
+            "Status: \(parseStatusLabel)",
+            "Confidence: \(confidenceLabel)",
+            "Grounded: \(extraction?.grounded == true ? "yes" : "no")",
+            "Human confirmation required: \(extraction?.requiresHumanConfirmation == true ? "yes" : "no")",
         ]
+        lines.append(contentsOf: extractedRows.map { "\($0.0): \($0.1)" })
+        lines.append(contentsOf: (extraction?.warnings ?? []).map { "Warning: \($0)" })
+        return lines
     }
 
     private var ctaPair: some View {
         HStack(spacing: Space.s3) {
-            Button(action: { isCreating = true; Task { await createShipment() } }) {
+            Button(action: { isCreating = true; Task { await rereadStoredDocument() } }) {
                 HStack {
                     if isCreating {
-                        ProgressView().tint(.white).scaleEffect(0.8)
+                        ProgressView().tint(palette.textPrimary).scaleEffect(0.8)
                     }
-                    Text("Create shipment from extract")
+                    Text("Re-read stored document")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
+                        .foregroundColor(palette.textPrimary)
                 }
                 .frame(maxWidth: .infinity)
-                .frame(height: 48)
-                .background(RoundedRectangle(cornerRadius: 14).fill(LinearGradient.primary))
+                .frame(minHeight: 48)
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(LinearGradient.diagonal, lineWidth: 1.5))
             }
+            .disabled(isCreating || reading || activeID == nil)
 
             RailSecondaryActionButton(
                 title: "Raw doc",
@@ -528,34 +472,69 @@ private struct RailDocumentIngestBody: View {
 
     // MARK: Data loading
 
+    @MainActor
     private func loadAll() async {
-        async let parseTask: ParsedDocument590 = EusoTripAPI.shared.query(
-            "documentManagement.classifyDocument",
-            input: DocIdIn590(documentId: documentId)
-        )
-        async let fieldsTask: ExtractedFields590 = EusoTripAPI.shared.query(
-            "documentManagement.extractDocumentData",
-            input: DocIdIn590(documentId: documentId)
-        )
-        async let draftTask: DraftShipment590 = EusoTripAPI.shared.query(
-            "documentManagement.extractDocumentData",
-            input: DocIdIn590(documentId: documentId)
-        )
-        async let dashTask: DocDashboard590 = EusoTripAPI.shared.queryNoInput(
-            "documentManagement.getDocumentDashboard"
-        )
-
-        parsed    = try? await parseTask
-        fields    = try? await fieldsTask
-        draft     = try? await draftTask
-        dashboard = try? await dashTask
+        guard !reading, !isCreating, let owner = session.authenticatedScope else { return }
+        reading = true
+        defer { reading = false }
+        loadError = nil
+        actionMessage = nil
+        let api = EusoTripAPI.shared
+        do {
+            let list = try await api.documentManagement.getDocuments(page: 1, pageSize: 100)
+            guard session.authenticatedScope == owner, !Task.isCancelled else { return }
+            choices = list.documents
+            if let id = activeID {
+                try await readProposal(id, owner: owner)
+            } else if choices.isEmpty {
+                loadError = "No documents are available."
+            }
+        } catch {
+            extraction = nil
+            loadError = "The documents did not load. Refresh the list."
+        }
+        guard session.authenticatedScope == owner, !Task.isCancelled else { return }
+        dashboard = try? await api.queryNoInput("documentManagement.getDocumentDashboard")
     }
 
-    private func createShipment() async {
+    @MainActor
+    private func readProposal(_ id: String, owner: EusoTripSession.AuthenticatedScope) async throws {
+        let value: DocumentExtractionWire590 = try await EusoTripAPI.shared.mutation(
+            "documentManagement.extractDocumentData", input: DocIdIn590(documentId: id))
+        guard session.authenticatedScope == owner, activeID == id, !Task.isCancelled,
+              value.documentId == id, value.requiresHumanConfirmation,
+              value.success == (value.status == "read"), (0...1).contains(value.confidence)
+        else { throw URLError(.badServerResponse) }
+        extraction = value
+    }
+
+    @MainActor
+    private func rereadStoredDocument() async {
         defer { isCreating = false }
-        let _: ParsedDocument590? = try? await EusoTripAPI.shared.query(
-            "documentManagement.classifyDocument",
-            input: DocIdIn590(documentId: documentId)
-        )
+        guard let id = activeID, let owner = session.authenticatedScope else { return }
+        loadError = nil
+        actionMessage = nil
+        extraction = nil
+        do {
+            let result = try await EusoTripAPI.shared.documentManagement.classifyDocument(documentId: id)
+            guard result.documentId == id, session.authenticatedScope == owner else { return }
+            try await readProposal(id, owner: owner)
+            if parseStatusOk {
+                actionMessage = "Review every proposed value before filing."
+            }
+        } catch {
+            loadError = "The scan result is unavailable. Refresh the document."
+        }
+    }
+
+    private func statusBanner(_ message: String, color: Color) -> some View {
+        Text(message)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(color)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(color.opacity(0.10))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(color.opacity(0.35), lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
