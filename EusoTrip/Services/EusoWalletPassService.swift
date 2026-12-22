@@ -18,7 +18,7 @@
 //                                     //   scanning fails (e.g. cracked
 //                                     //   yard-worker phone, no camera
 //                                     //   permissions)
-//        pkpassUrl: String?,         // signed PKPass bundle URL on Azure
+//        pkpassUrl: String?,         // signed PKPass bundle URL in private storage
 //                                     //   Blob; nil while the signing
 //                                     //   pipeline is offline. UI falls
 //                                     //   back to inline QR + shortCode
@@ -116,7 +116,7 @@ final class EusoWalletPassService {
         // 1. Mint the credential server-side. The server signs the QR
         //    payload, generates a 5-digit shortCode, and (when the
         //    signing pipeline is healthy) uploads a .pkpass bundle to
-        //    Azure Blob and returns its presigned URL.
+        //    private storage and returns its presigned URL.
         struct Input: Encodable { let loadId: String }
         let credential: PickupCredential
         do {
@@ -161,7 +161,7 @@ final class EusoWalletPassService {
 
         // 3. Pull the .pkpass bytes. We use a fresh `URLSession` here
         //    rather than `EusoTripAPI.session` because the bundle URL
-        //    is presigned (Azure Blob) and shouldn't carry our auth
+        //    is presigned (private storage) and shouldn't carry our auth
         //    cookies — those would just bloat the request and pin us
         //    to a CORS-unfriendly path.
         let data: Data

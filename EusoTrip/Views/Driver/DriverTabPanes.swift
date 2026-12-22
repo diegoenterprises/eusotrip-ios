@@ -5015,7 +5015,7 @@ struct DrivereSangCoachSheet: View {
     }
 
     /// Push the driver's message into the transcript, then ship it to
-    /// `esang.chat` on the live backend (eusotrip-app.azurewebsites.net)
+    /// `esang.chat` on the live backend (eusotrip.com)
     /// — same procedure the web app uses, so replies here match what
     /// drivers get in the browser. Falls back to the canned intent
     /// matcher only if the network call fails, so the orb is never

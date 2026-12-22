@@ -2,7 +2,7 @@
 //  EusoTripConfig.swift
 //  EusoTrip Watch App
 //
-//  Central config. The iOS companion app points at the Azure App Service
+//  Central config. The iOS companion app points at the production
 //  host; the watch must match so auth tokens minted on the phone remain
 //  valid server-side.
 //
@@ -13,7 +13,7 @@ enum EusoTripConfig {
     /// Base URL of the EusoTrip server. Must match the iOS app's
     /// `EusoTripAPI.baseURL`. Trailing slash matters so we can
     /// `appendingPathComponent("api/trpc")` cleanly.
-    static let apiBaseURL: String = "https://eusotrip-app.azurewebsites.net/"
+    static let apiBaseURL: String = "https://eusotrip.com/"
 
     /// Handoff activity type — must be declared in both iOS and watchOS
     /// Info.plist under `NSUserActivityTypes`.

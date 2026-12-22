@@ -2,7 +2,6 @@
 //  348_Legal.swift
 //  EusoTrip — Shipper · Legal · TOS / Privacy / Cookie / OSS / Compliance + About this app.
 //
-//  Founder doctrine 2026-05-07: every legal doc renders IN-APP. No
 //  more `UIApplication.open(URL)` to the web. About this app gets a
 //  proper Apple-style design with the Eusorone Austin lockup +
 //  Mike "Diego" Usoro author credit baked in.
@@ -325,7 +324,6 @@ enum LegalDocCopy {
 
             • app_session_id - your authenticated session. HttpOnly, Secure, SameSite=Lax. Expires after 14 days of inactivity.
             • XSRF-TOKEN - CSRF defense for state-changing requests. Renewed on every sign-in.
-            • eusotrip_region - routes requests to the nearest Azure region for latency. Stored 30 days.
             • _cf_bm - Cloudflare bot management. Stateless, 30 minutes.
 
             B. FUNCTIONAL (on by default - opt out under Settings → Privacy).
@@ -551,7 +549,7 @@ enum LegalDocCopy {
 
             • SOC 2 Type II - Eusorone Technologies, Inc. operates a SOC 2 Type II audited security program covering Security, Availability and Confidentiality trust criteria. Reports are available to enterprise customers under NDA via security@eusotrip.com.
             • ISO 27001 - alignment in progress; certification target Q4 2026.
-            • Encryption - TLS 1.3 in transit, AES-256 at rest. Azure Key Vault for secrets.
+            • Encryption - TLS 1.3 in transit, AES-256 at rest.
             • Penetration testing - annual third-party pen test (CrowdStrike); summary letter available under NDA.
             • Bug bounty - security@eusotrip.com (PGP key on the eusotrip.com/security page).
 

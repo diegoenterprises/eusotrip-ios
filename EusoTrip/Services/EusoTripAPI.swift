@@ -12,7 +12,7 @@
 //  Auth: JWT cookie (set by auth.login) or Authorization: Bearer <token>.
 //  Cookies persist via HTTPCookieStorage.shared so auth survives app restarts.
 //
-//  Backend host: eusotrip-app.azurewebsites.net (Azure App Service).
+//  Backend host: eusotrip.com (production).
 //
 
 import Foundation
@@ -309,8 +309,10 @@ final class EusoTripAPI: ObservableObject {
     /// All stored properties have default values, so no body work is needed.
     nonisolated init() {}
 
-    /// Live Azure App Service host.  Override via `configure(baseURL:)` if needed.
-    var baseURL: URL? = URL(string: "https://eusotrip-app.azurewebsites.net")
+    /// Live production host.  Override via `configure(baseURL:)` if needed.
+    var baseURL: URL? = {
+        return URL(string: "https://eusotrip.com")
+    }()
 
     /// Bearer token (SSO / passwordless).  Set when the user signs in.
     var authToken: String?
@@ -516,6 +518,33 @@ final class EusoTripAPI: ObservableObject {
         return String(data: data, encoding: .utf8)
     }
 
+    // This value identifies old keychain records only. It is never a request URL.
+    private nonisolated static let retiredCookieDomain = "eusotrip-app.azurewebsites.net"
+
+    nonisolated static func savedRefreshForPublicHost(
+        _ bag: [[String: String]], target: URL, existing: [HTTPCookie], now: Date
+    ) -> HTTPCookie? {
+        guard target.absoluteString == "https://eusotrip.com",
+              !existing.contains(where: { $0.name == "app_refresh_token" }) else { return nil }
+        let records = bag.filter { $0[HTTPCookiePropertyKey.name.rawValue] == "app_refresh_token" }
+        guard records.count == 1, let record = records.first,
+              record[HTTPCookiePropertyKey.domain.rawValue]?.lowercased() == retiredCookieDomain,
+              record[HTTPCookiePropertyKey.path.rawValue] == "/",
+              record[HTTPCookiePropertyKey.secure.rawValue]?.uppercased() == "TRUE",
+              record["HttpOnly"]?.uppercased() == "TRUE",
+              let rawExpiry = record[HTTPCookiePropertyKey.expires.rawValue],
+              let expiry = ISO8601DateFormatter().date(from: rawExpiry), expiry > now,
+              let value = record[HTTPCookiePropertyKey.value.rawValue],
+              !value.isEmpty, value.utf8.count <= 4096,
+              value.utf8.allSatisfy({ (33...126).contains($0) && ![34, 44, 59, 92].contains($0) })
+        else { return nil }
+        return HTTPCookie(properties: [
+            .name: "app_refresh_token", .value: value, .path: "/",
+            .originURL: target, .secure: "TRUE", .expires: expiry,
+            HTTPCookiePropertyKey("HttpOnly"): "TRUE"
+        ])
+    }
+
     /// Rehydrate auth cookies saved by `authCookieSnapshotJSON()` back
     /// into the shared jar. Sets `expiresDate` to +1 year so the cookie
     /// is treated as persistent (the original server-issued cookie was
@@ -527,8 +556,18 @@ final class EusoTripAPI: ObservableObject {
         else { return }
         let isoFmt = ISO8601DateFormatter()
         let store = HTTPCookieStorage.shared
+        // Build 857 saved a host-only cookie in the app's keychain. Only the
+        // production refresh grant may move. The server must still rotate it.
+        if let target = baseURL,
+           let migrated = Self.savedRefreshForPublicHost(bag, target: target,
+               existing: store.cookies(for: target) ?? [], now: Date()) {
+            store.setCookies([migrated], for: target, mainDocumentURL: target)
+        }
         let farFuture = Date().addingTimeInterval(365 * 24 * 60 * 60)
         for dict in bag {
+            // Do not put a retired host's cookies back in shared storage.
+            if dict[HTTPCookiePropertyKey.domain.rawValue]?.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".")) == Self.retiredCookieDomain { continue }
             var props: [HTTPCookiePropertyKey: Any] = [:]
             for (k, v) in dict {
                 let key = HTTPCookiePropertyKey(rawValue: k)
@@ -1521,7 +1560,7 @@ final class EusoTripAPI: ObservableObject {
     /// Fetch raw bytes from an arbitrary HTTPS URL via the session
     /// that already owns our cookies + bearer. Attaches the bearer
     /// only when the URL's host matches the configured `baseURL`
-    /// host so signed third-party URLs (Azure Blob SAS, S3 pre-sign)
+    /// host so signed third-party URLs (presigned, S3 pre-sign)
     /// don't get their signature clobbered by an extra Auth header.
     /// Used by the in-app PDF viewer + the file-download share sheet
     /// so every doc render stays in-app and never punts to Safari.
@@ -22195,7 +22234,7 @@ struct ShipperComplianceAPI {
 
     /// Outcome of an upload mutation. The server-side handler is
     /// currently a stub (returns success: true with a placeholder
-    /// documentId); full S3 / Azure Blob wiring lands in a
+    /// documentId); full S3 / private storage wiring lands in a
     /// follow-up server firing. iOS path is correct as-is.
     struct UploadResult: Decodable, Hashable {
         let success: Bool
