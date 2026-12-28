@@ -34,7 +34,7 @@ A SwiftUI app for iPhone, iPad, Apple Watch, and CarPlay that runs the full load
 
 ## Web platform
 
-This app pairs with the **[eusoronetechnologiesinc](https://github.com/diegoenterprises/eusoronetechnologiesinc)** web repo (React + TypeScript + Vite frontend, Express + tRPC backend, MySQL on Azure). Every endpoint the iOS app consumes is defined there.
+This app pairs with the **[eusoronetechnologiesinc](https://github.com/diegoenterprises/eusoronetechnologiesinc)** web repo (React + TypeScript + Vite frontend, Express + tRPC backend, MySQL on Hostinger). Every endpoint the iOS app consumes is defined there.
 
 ## Build
 

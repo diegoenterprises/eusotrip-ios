@@ -76,7 +76,7 @@
 
   "brand": {
     "gradientStops": ["#2E7BF6", "#1E63F0", "#3A4DE8", "#5A3AE0", "#7B2FD4", "#9E22C8", "#BE1FC4"],
-    "gradientDirection": "topToBottom (azure crown -> magenta base)",
+    "gradientDirection": "topToBottom (blue crown -> magenta base)",
     "atmosphere": ["#E06AE0", "#E080E0", "#C080C0"],
     "highlight": "#E6ECFF",
     "background": "#0A0A14"

@@ -2,11 +2,9 @@
 //  345_TwoFactorManage.swift
 //  EusoTrip — Shipper · 2FA manage (Arc K).
 //
-//  Founder doctrine 2026-05-07: '2FA make sure this is built
-//  correctly we have the azure infrastructure to make so'. Real
 //  TOTP enrollment flow with QR scan + verify + backup codes.
 //
-//  Backend (Azure-hosted) endpoints:
+//  Backend endpoints:
 //    auth.tfaStatus              → { enabled, methods, backupCodesRemaining, lastUsed }
 //    auth.tfaSetupTOTP           → { otpAuthUrl, secret, qrCodeBase64 }
 //    auth.tfaVerifyTOTP(code)    → { success, backupCodes: [String] }
@@ -143,7 +141,7 @@ private struct TwoFactorBody: View {
                 Text("SHIPPER · TWO-FACTOR AUTH").font(.system(size: 9, weight: .heavy)).tracking(1.0).foregroundStyle(LinearGradient.diagonal)
             }
             Text("Two-factor authentication").font(.system(size: 22, weight: .heavy)).foregroundStyle(palette.textPrimary)
-            Text("Azure AD-backed. TOTP, backup codes, audit log on every sign-in.")
+            Text("Use an authenticator app or a backup code to sign in.")
                 .font(EType.caption).foregroundStyle(palette.textSecondary)
         }
     }

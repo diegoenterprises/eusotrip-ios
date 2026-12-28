@@ -2426,7 +2426,7 @@ private struct RoleNavBackOverlay: ViewModifier {
 /// native iOS surface in this session. Loads `app.eusotrip.com` in an
 /// SFSafariViewController on tap. The user is already authenticated via
 /// the same Bearer token cookie the iOS app uses against
-/// `eusotrip-app.azurewebsites.net`, so the web app honors the session
+/// `eusotrip.com`, so the web app honors the session
 /// without a re-login.
 struct WebContinuationSurface: View {
     let role: EusoRole
@@ -2439,7 +2439,7 @@ struct WebContinuationSurface: View {
 
     private var continuationURL: URL {
         // Production web app. Keep this as the public domain rather
-        // than the Azure backend host because the web SPA + cookies
+        // than a separate API host because the web SPA + cookies
         // live on eusotrip.com.
         URL(string: "https://app.eusotrip.com/\(pathSlug)")!
     }

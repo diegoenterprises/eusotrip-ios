@@ -16,7 +16,7 @@
 //  BINDINGS: calls the real EusoTripAPI (see EusoTripAPI+Wallet.swift). The
 //  pkpass download routes through `api.fetchAuthenticatedData(url)` — the
 //  shared, BOUNDED session (22s/120s, per the no-lingering-load rule) that also
-//  attaches the bearer only for our own host (Azure Blob SAS URLs keep their
+//  attaches the bearer only for our own host (presigned URLs keep their
 //  signature). The load id is normalized to NUMERIC before minting because the
 //  server does `parseInt(loadId)` and a display id like "LD-1039" → NaN →
 //  "Invalid loadId".
